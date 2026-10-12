@@ -14,14 +14,35 @@
 /// The statements in `text`, in order, with their surrounding blank space
 /// removed and empty pieces dropped.
 ///
-/// `driver` decides the dialect's extras. A driver whose statements are not
-/// SQL at all — Mongo's command documents, Redis's command lines — gets the
-/// whole text back as ONE statement, because a JSON document full of
-/// semicolons is not several commands and splitting it would be destroying it.
+/// `driver` decides where the boundaries are, and there are three kinds of
+/// answer:
+///
+///   * SQL: a `;` that is not inside a string, a comment or a `$$` body, plus
+///     SQL Server's `GO` on a line of its own.
+///   * DOCUMENTS (Mongo, DynamoDB): one balanced `{…}` is one command. A
+///     semicolon inside one is not a boundary and neither is a newline — a
+///     pretty-printed document spans twenty lines and is still one command.
+///   * COMMAND LINES (Redis, S3, CloudWatch): one line is one command, blank
+///     lines dropped. That is what those languages are: `GET a` then `DEL b`.
+///
+/// Anything else — Flux, where a pipeline spans lines and means nothing cut in
+/// half — comes back as ONE statement. That is also the answer for a dialect
+/// this function has never been taught: returning the text whole lets the
+/// server say what it thinks, while a guessed cut sends it half a command.
 pub fn split(driver: &str, text: &str) -> Vec<String> {
     if !is_sql(driver) {
-        let t = text.trim();
-        return if t.is_empty() { Vec::new() } else { vec![t.to_string()] };
+        return match shape_of(driver) {
+            NonSql::Documents => documents(text),
+            NonSql::Lines => lines(text),
+            NonSql::Whole => {
+                let t = text.trim();
+                if t.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![t.to_string()]
+                }
+            }
+        };
     }
     let go = driver == "mssql";
     let dollar = matches!(driver, "postgres" | "cockroachdb" | "redshift");
@@ -155,6 +176,86 @@ pub fn split(driver: &str, text: &str) -> Vec<String> {
 /// because the client has a name and the registry is not needed to answer.
 fn is_sql(driver: &str) -> bool {
     !matches!(driver, "mongodb" | "redis" | "dynamodb" | "s3" | "influxdb" | "cloudwatch")
+}
+
+/// What a non-SQL dialect's statements are SEPARATED by.
+enum NonSql {
+    /// One balanced `{…}` is one command.
+    Documents,
+    /// One line is one command.
+    Lines,
+    /// The text is one statement, whatever is in it.
+    Whole,
+}
+
+/// Which of the three a non-SQL driver is.
+///
+/// Here rather than in a client for the reason the whole module is: a client
+/// that learned "Mongo is documents, Redis is lines" learned it separately from
+/// every other client, and there are two of them. It is also the thing that
+/// decides whether a buffer of three Redis commands runs as three commands or
+/// as one that no server accepts.
+fn shape_of(driver: &str) -> NonSql {
+    match driver {
+        // A command document, which may be pretty-printed over many lines.
+        "mongodb" | "dynamodb" => NonSql::Documents,
+        // One command per line, the way both of these are written everywhere
+        // they are written.
+        "redis" | "s3" | "cloudwatch" => NonSql::Lines,
+        // Flux: a pipeline spans lines and means nothing cut in half.
+        _ => NonSql::Whole,
+    }
+}
+
+/// One balanced `{…}` per statement, in order.
+///
+/// Depth counting, with strings skipped: a `{` or `}` inside `"a}b"` is a
+/// character in a value, and a document cut at one is not JSON any more.
+/// Anything between documents (a stray comma, a blank line) is dropped, and a
+/// trailing UNBALANCED document is still returned — the server's parser says
+/// what is wrong with it far better than this would.
+fn documents(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    for c in text.chars() {
+        if depth > 0 || c == '{' {
+            cur.push(c);
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    push(&mut out, &cur);
+                    cur.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+    push(&mut out, &cur);
+    out
+}
+
+/// One line per statement, blank lines dropped.
+fn lines(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        push(&mut out, line);
+    }
+    out
 }
 
 fn push(out: &mut Vec<String>, s: &str) {
@@ -318,5 +419,53 @@ mod tests {
         assert_eq!(split("redis", "SET a \"x;y\""), vec!["SET a \"x;y\""]);
         // Still nothing from nothing.
         assert!(split("mongodb", "  ").is_empty());
+    }
+
+    /// Two documents are two commands. They cannot be sent as one — a server
+    /// that is handed `{…}{…}` answers about trailing characters — and a client
+    /// is not the place that learns this: the GUI's box and the editor's buffer
+    /// both hold several, and both used to send them as one.
+    #[test]
+    fn two_documents_are_two_statements() {
+        let text = "{\"find\": \"a\"}\n{\"find\": \"b\"}";
+        assert_eq!(split("mongodb", text), vec!["{\"find\": \"a\"}", "{\"find\": \"b\"}"]);
+        assert_eq!(split("dynamodb", text).len(), 2, "a document store is a document store");
+    }
+
+    /// A document written out over many lines is still ONE, and a brace inside
+    /// a string is a character rather than a boundary.
+    #[test]
+    fn a_pretty_printed_document_is_still_one_statement() {
+        let text = "{\n  \"find\": \"t\",\n  \"filter\": { \"a\": \"}{\" }\n}\n";
+        let out = split("mongodb", text);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(out[0].ends_with('}'));
+        assert!(out[0].contains("\"}{\""), "the braces in the value survived");
+    }
+
+    /// An escaped quote does not end the string it is in, so the braces after
+    /// it are still inside the value.
+    #[test]
+    fn an_escaped_quote_does_not_end_a_string() {
+        let text = r#"{"a": "x\"} {"} {"b": 1}"#;
+        assert_eq!(split("mongodb", text).len(), 2, "{text}");
+    }
+
+    /// A command language is written one per line, and that is how it runs.
+    #[test]
+    fn a_command_language_splits_by_line() {
+        assert_eq!(split("redis", "GET a\n\nDEL b\n"), vec!["GET a", "DEL b"]);
+        assert_eq!(split("s3", "ls one\nls two"), vec!["ls one", "ls two"]);
+        assert_eq!(split("cloudwatch", "tail x"), vec!["tail x"]);
+    }
+
+    /// And a pipeline is not cut at all: a Flux query spans lines and means
+    /// nothing in halves. The same answer covers a dialect this module has
+    /// never been taught — the server says what it thinks of the whole text.
+    #[test]
+    fn a_pipeline_is_one_statement() {
+        let flux = "from(bucket: \"b\")\n  |> range(start: -1h)\n  |> count()";
+        assert_eq!(split("influxdb", flux), vec![flux]);
+        assert_eq!(split("something-new", "a\nb").len(), 1);
     }
 }
