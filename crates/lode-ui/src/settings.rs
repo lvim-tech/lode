@@ -126,6 +126,14 @@ pub enum Category {
 }
 
 impl Category {
+    /// The page the window opens on.
+    ///
+    /// Named once and read twice — by the window and by `--check-panels` —
+    /// because "which page is open" is the one thing a check of the settings
+    /// window can make from outside it, and a check that names the page
+    /// separately would be checking its own copy.
+    pub const OPENS_ON: Category = Category::General;
+
     pub fn all() -> [Category; 12] {
         use Category::*;
         [
@@ -296,7 +304,7 @@ impl SettingsWindow {
             workspace,
             theme,
             scale,
-            category: Category::General,
+            category: Category::OPENS_ON,
             search,
             drivers,
             tunnels,

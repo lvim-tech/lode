@@ -28,20 +28,39 @@ if ! printf '%s' "$OUT" | grep -q "geometry: every width and height is positive"
     FAIL=1
 fi
 
-# 2. The settings panel has its five groups, and one of them is open. A panel
-#    with everything shut looks broken; a panel with no groups IS broken.
-N=$(printf '%s' "$OUT" | sed -n 's/^settings groups: \([0-9]*\) .*/\1/p')
-if [ "$N" != "5" ]; then
-    echo "panels: expected 5 settings groups, got '${N:-none}'"
+# 2. The settings window has its categories, it has as many as it says it
+#    has, and ONE of them is the page it opens on. A window with no
+#    categories is broken; a window whose list has nothing chosen in it looks
+#    like one that failed to load.
+#
+#    This used to count five collapsible GROUPS in a settings panel. There is
+#    no settings panel any more — the gear opens a window with a list beside
+#    the detail — so it had been failing on a line the client stopped
+#    printing, which is a check that tells you nothing twice a day. The
+#    count is not pinned: a category added is ordinary, and a test that has
+#    to be edited for it is a test people learn to edit without reading.
+LINE=$(printf '%s' "$OUT" | sed -n 's/^settings categories: //p')
+N=${LINE%% *}
+NAMES=$(printf '%s' "$LINE" | sed -n 's/^[0-9]* (\(.*\))$/\1/p')
+case "$N" in
+    ''|*[!0-9]*) echo "panels: no settings categories line at all"; FAIL=1 ;;
+    0) echo "panels: the settings window has no categories"; FAIL=1 ;;
+esac
+# As many names as it counted: a count and a list that disagree mean one of
+# them is derived from something other than the window.
+LISTED=$(printf '%s' "$NAMES" | tr '·' '\n' | grep -c '[^ ]')
+if [ -n "$NAMES" ] && [ "$LISTED" != "$N" ]; then
+    echo "panels: says $N categories and lists $LISTED"
     FAIL=1
 fi
-if ! printf '%s' "$OUT" | grep -q 'settings groups: .*\*'; then
-    echo "panels: no settings group is open — the panel would look shut"
+OPEN=$(printf '%s' "$NAMES" | tr -cd '*' | wc -c)
+if [ "$OPEN" != "1" ]; then
+    echo "panels: $OPEN categories marked as the one it opens on, want exactly 1"
     FAIL=1
 fi
 
 if [ "$FAIL" -eq 0 ]; then
-    printf '%s\n' "$OUT" | grep -E "^(panel_w|line_h|settings groups)"
+    printf '%s\n' "$OUT" | grep -E "^(panel_w|line_h|settings categories)"
     echo "panels: PASS"
     exit 0
 fi

@@ -564,11 +564,23 @@ pub fn report_panels(cx: &gpui::App) {
     // The settings WINDOW's categories. There is no settings panel any more:
     // the gear opens a window, because a list beside the detail of what is
     // picked in it is not a shape a narrow column can hold.
+    //
+    // The one marked `*` is the page the window OPENS ON. It is printed
+    // because it is the only thing about this window a check from outside can
+    // ask: a list with nothing chosen in it looks like a window that failed
+    // to load, which is what the old collapsible panel's "none of the groups
+    // is open" check was about.
     let cats = crate::settings::Category::all();
     println!(
         "settings categories: {} ({})",
         cats.len(),
-        cats.iter().map(|c| c.title()).collect::<Vec<_>>().join(" · ")
+        cats.iter()
+            .map(|c| {
+                let open = if *c == crate::settings::Category::OPENS_ON { "*" } else { "" };
+                format!("{}{open}", c.title())
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
     );
 
     // Which panels END by returning their own list. Settings once did not: it
