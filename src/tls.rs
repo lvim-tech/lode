@@ -195,6 +195,50 @@ pub fn client_config(tls: &TlsSpec) -> anyhow::Result<Arc<ClientConfig>> {
     Ok(Arc::new(config))
 }
 
+/// Turn a refused handshake into a sentence that names what refused it.
+///
+/// rustls says `invalid peer certificate: UnknownIssuer`. That is true, and it
+/// names nothing: not the file whose certificates were trusted, not the system
+/// store when there was no file, and not the second way a chain goes missing —
+/// a server that sends its own certificate and leaves out the intermediate that
+/// links it to the root. Three different things to go and fix, and the same six
+/// words for all of them.
+///
+/// This is here rather than in a driver because the TRUST is decided here: the
+/// same `TlsSpec` that chose a root store is the one that can say which it was.
+/// Drivers pass their error text through it on the way out.
+///
+/// Anything that is not a certificate refusal comes back untouched — a wrapped
+/// error that says more than it knows is worse than a short one.
+pub fn explain(err: &str, tls: &TlsSpec) -> String {
+    let trust = match &tls.ca {
+        Some(path) => format!("the CA in '{path}'"),
+        None => "any CA in this machine's trust store \u{2014} a private CA has to be named by the connection's `ca`"
+            .to_string(),
+    };
+    if err.contains("UnknownIssuer") {
+        return format!(
+            "{err} \u{2014} the server's certificate does not chain to {trust}. Either that is not the CA \
+             that signed it, or the server is sending only its own certificate and not the intermediate \
+             between them."
+        );
+    }
+    if err.contains("NotValidForName") {
+        return format!(
+            "{err} \u{2014} the certificate does not name the address that was dialled. Through a tunnel or \
+             a proxy no certificate can, which is what `verify_ca` is for: it checks the chain and lets the \
+             name go."
+        );
+    }
+    if err.contains("Expired") {
+        return format!(
+            "{err} \u{2014} the certificate is outside its validity window. The clock at BOTH ends counts, so \
+             check this machine's as well as the server's."
+        );
+    }
+    err.to_string()
+}
+
 /// Apply the optional client certificate (mutual X.509), else no client auth.
 fn finish(
     builder: rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>,
@@ -217,6 +261,53 @@ fn finish(
 mod tests {
     use super::*;
     use crate::spec::TlsMode;
+
+    /// `UnknownIssuer` names the CA FILE when there is one, because the file is
+    /// the thing to go and look at.
+    #[test]
+    fn an_unknown_issuer_names_the_ca_that_was_trusted() {
+        let tls = TlsSpec {
+            mode: TlsMode::VerifyCa,
+            ca: Some(crate::spec::FsPath::new("/etc/ssl/internal-ca.pem")),
+            ..Default::default()
+        };
+        let out = explain("invalid peer certificate: UnknownIssuer", &tls);
+        assert!(out.contains("/etc/ssl/internal-ca.pem"), "{out}");
+        // And the OTHER way a chain goes missing, which is the one people do not
+        // think of: the server sending its leaf without the intermediate.
+        assert!(out.contains("intermediate"), "{out}");
+        // The original words survive: they are what a search finds.
+        assert!(out.contains("UnknownIssuer"), "{out}");
+    }
+
+    /// With no CA of its own, the connection was verified against the machine's
+    /// store — and a private CA will never be in there, so the message says what
+    /// to do about it.
+    #[test]
+    fn with_no_ca_it_says_whose_trust_store_refused() {
+        let tls = TlsSpec {
+            mode: TlsMode::VerifyFull,
+            ..Default::default()
+        };
+        let out = explain("invalid peer certificate: UnknownIssuer", &tls);
+        assert!(out.contains("trust store"), "{out}");
+        assert!(out.contains("`ca`"), "{out}");
+    }
+
+    /// A name mismatch is the one failure that is EXPECTED through a tunnel, so
+    /// it points at the mode that exists for exactly that.
+    #[test]
+    fn a_name_mismatch_points_at_verify_ca() {
+        let out = explain("invalid peer certificate: NotValidForName", &TlsSpec::default());
+        assert!(out.contains("verify_ca"), "{out}");
+    }
+
+    /// Anything that is not about a certificate is left exactly as it came.
+    #[test]
+    fn everything_else_is_passed_through_untouched() {
+        let err = "connection refused (os error 111)";
+        assert_eq!(explain(err, &TlsSpec::default()), err);
+    }
 
     /// A verifier that answers whatever the test says, so the one thing under
     /// test is what `VerifyChainOnly` DOES with each answer. No certificate is

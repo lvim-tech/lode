@@ -343,7 +343,8 @@ impl PgConnection {
                 if tls.required() {
                     // Do NOT fall back — reject rather than send credentials in the clear.
                     Err(anyhow::anyhow!(
-                        "postgres: TLS is required but the server did not accept it: {e}"
+                        "postgres: TLS is required but the server did not accept it: {}",
+                        crate::tls::explain(&e.to_string(), &tls)
                     ))
                 } else {
                     // Prefer: fall back to plaintext, surfaced via encrypted=false.

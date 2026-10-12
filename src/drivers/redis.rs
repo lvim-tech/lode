@@ -176,7 +176,7 @@ async fn tls_stream(
     tokio_rustls::TlsConnector::from(config)
         .connect(server, dial(addr).await?)
         .await
-        .map_err(|e| anyhow::anyhow!("redis tls handshake failed: {e}"))
+        .map_err(|e| anyhow::anyhow!("redis tls handshake failed: {}", crate::tls::explain(&e.to_string(), tls)))
 }
 
 /// A multiplexed connection over a stream this driver opened, with the task
@@ -275,7 +275,13 @@ impl Driver for RedisDriver {
                 task,
                 encrypted: true,
             })),
-            Err(e) if tls.required() => Err(anyhow::anyhow!("redis: TLS is required but the connection failed: {e}")),
+            Err(e) if tls.required() => Err(anyhow::anyhow!(
+                "redis: TLS is required but the connection failed: {}",
+                // Through `multiplex` a certificate refusal arrives as the first
+                // exchange's error rather than the handshake's, so it is explained
+                // here too — the same words either way round.
+                crate::tls::explain(&e.to_string(), tls)
+            )),
             // Prefer: a server with no TLS is still a server. The link comes up
             // in the clear and `encrypted` says so.
             Err(_) => {
