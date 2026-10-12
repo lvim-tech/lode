@@ -15,6 +15,7 @@ use base64::Engine as _;
 use futures_util::StreamExt;
 use mongodb::bson::{Bson, Document};
 use mongodb::options::{ClientOptions, Credential, ServerAddress};
+use std::time::Duration;
 use mongodb::{Client, Cursor};
 
 use crate::driver::{Connection, Driver, ResultStream};
@@ -345,15 +346,8 @@ impl Driver for MongoDriver {
             .rsplit_once(':')
             .ok_or_else(|| anyhow::anyhow!("net resolved a malformed address"))?;
 
-        let mut opts = ClientOptions::default();
-        opts.hosts = vec![ServerAddress::Tcp {
-            host: rhost.to_string(),
-            port: rport.parse().ok(),
-        }];
+        let mut opts = client_options(rhost, rport.parse().ok(), CONNECT_BUDGET);
         opts.credential = credential(spec).await?;
-        // A single mongod is a standalone; connect directly (no replica-set discovery).
-        opts.direct_connection = Some(true);
-        opts.app_name = Some("lode".to_string());
 
         let tls = &spec.tls;
         // Try encrypted first when TLS is wanted.
@@ -370,6 +364,13 @@ impl Driver for MongoDriver {
             }
             let mut tls_opts = opts.clone();
             tls_opts.tls = Some(mongodb::options::Tls::Enabled(topts));
+            // A PROBE gets seconds; a connection that must be encrypted gets the
+            // full budget. The difference is whether this attempt failing is an
+            // ANSWER (prefer: the server has no TLS, use the plaintext link) or
+            // the end of the road (require: there is nothing to fall back to).
+            if !tls.required() {
+                budget(&mut tls_opts, PROBE_BUDGET);
+            }
             match MongoConnection::probe(tls_opts, &db).await {
                 Ok(client) => {
                     return Ok(Box::new(MongoConnection {
@@ -393,6 +394,53 @@ impl Driver for MongoDriver {
         let client = MongoConnection::probe(opts, &db).await?;
         Ok(Box::new(MongoConnection { client, db, encrypted }))
     }
+}
+
+/// How long one connect may spend FINDING a server.
+///
+/// The driver's own default is thirty seconds, and thirty seconds is a long
+/// time to be told that a host is wrong. Ten is past every real handshake over
+/// a slow link and well short of a person deciding the editor has hung.
+const CONNECT_BUDGET: Duration = Duration::from_secs(10);
+
+/// And how long the TLS PROBE may, when TLS is only PREFERRED.
+///
+/// `prefer` means "try encrypted, fall back to plaintext", so the probe failing
+/// is the expected outcome against a server with no TLS — and until this was
+/// bounded, learning that cost the full thirty-second server-selection timeout
+/// before the connection that was always going to work came up. Measured on a
+/// local mongod with no TLS: 30 005 ms with the default, 15 ms with TLS off.
+/// A probe that is still unanswered after three seconds has told us what we
+/// needed to know.
+const PROBE_BUDGET: Duration = Duration::from_secs(3);
+
+/// The time budgets, in ONE place so a probe and a connect cannot drift apart.
+///
+/// Both are set: `server_selection_timeout` bounds the search for a server that
+/// answers, `connect_timeout` bounds the socket underneath it. Either one left
+/// at its default would make the other's budget a suggestion.
+fn budget(opts: &mut ClientOptions, how_long: Duration) {
+    opts.server_selection_timeout = Some(how_long);
+    opts.connect_timeout = Some(how_long);
+}
+
+/// The options every connect starts from: one host, dialled directly, with its
+/// budget.
+///
+/// `direct_connection` because a single mongod is a standalone — and because
+/// through a tunnel it is the only thing that works: replica-set discovery
+/// would hand back the hostnames the SET advertises, which name machines this
+/// side cannot reach.
+fn client_options(host: &str, port: Option<u16>, how_long: Duration) -> ClientOptions {
+    let mut opts = ClientOptions::default();
+    opts.hosts = vec![ServerAddress::Tcp {
+        host: host.to_string(),
+        port,
+    }];
+    opts.direct_connection = Some(true);
+    opts.app_name = Some("lode".to_string());
+    budget(&mut opts, how_long);
+    opts
 }
 
 /// A live MongoDB connection with a current database.
@@ -1016,5 +1064,56 @@ impl ResultStream for MongoCursorStream {
         } else {
             Ok(Some(rows))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every connect is BOUNDED. The driver's default is thirty seconds, which
+    /// is how long a wrong host used to take to say so, and the default is what
+    /// a `ClientOptions::default()` leaves behind — so the test checks the
+    /// fields are set at all, and then that they are what we meant.
+    #[test]
+    fn a_connect_is_given_a_budget_rather_than_the_drivers_half_minute() {
+        assert!(
+            ClientOptions::default().server_selection_timeout.is_none(),
+            "the driver's own default is what this guards against \u{2014} if it ever becomes explicit, read it"
+        );
+        let opts = client_options("127.0.0.1", Some(27017), CONNECT_BUDGET);
+        assert_eq!(opts.server_selection_timeout, Some(CONNECT_BUDGET));
+        assert_eq!(opts.connect_timeout, Some(CONNECT_BUDGET));
+        assert!(CONNECT_BUDGET < Duration::from_secs(30), "or it is not a budget");
+    }
+
+    /// And a PROBE is given less than a connect, because its failure is the
+    /// answer rather than the end: `prefer` tries TLS and falls back, and until
+    /// this was bounded the fall-back cost half a minute on every connect to a
+    /// server with no TLS.
+    #[test]
+    fn a_tls_probe_is_given_less_than_a_connect() {
+        assert!(PROBE_BUDGET < CONNECT_BUDGET);
+        let mut opts = client_options("127.0.0.1", Some(27017), CONNECT_BUDGET);
+        budget(&mut opts, PROBE_BUDGET);
+        assert_eq!(opts.server_selection_timeout, Some(PROBE_BUDGET));
+        assert_eq!(opts.connect_timeout, Some(PROBE_BUDGET));
+    }
+
+    /// One host, dialled directly. Through a tunnel that is the only thing that
+    /// works: replica-set discovery answers with the names the SET advertises,
+    /// and this side cannot reach them.
+    #[test]
+    fn one_host_is_dialled_directly() {
+        let opts = client_options("127.0.0.1", Some(27017), CONNECT_BUDGET);
+        assert_eq!(opts.direct_connection, Some(true));
+        assert_eq!(opts.hosts.len(), 1);
+        assert_eq!(
+            opts.hosts[0],
+            ServerAddress::Tcp {
+                host: "127.0.0.1".into(),
+                port: Some(27017)
+            }
+        );
     }
 }
