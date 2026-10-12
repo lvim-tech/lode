@@ -80,6 +80,11 @@ pub struct MetaOwned {
     pub hint: String,
     #[serde(default)]
     pub browse: String,
+    /// How to count one object, the same kind of fact as `browse` and taken the
+    /// same way. A child that says nothing declares no count, and a client then
+    /// shows no total rather than a wrong one.
+    #[serde(default)]
+    pub count: String,
     #[serde(default)]
     pub time_filter: String,
 }
@@ -177,6 +182,7 @@ impl MetaOwned {
             hint: s(self.hint),
             browse: s(self.browse),
             browse_by_kind: &[],
+            count: s(self.count),
             query_form: &[],
             query_template: "",
             browse_form: &[],

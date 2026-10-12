@@ -72,6 +72,7 @@ const MARIADB_META: DriverMeta = DriverMeta {
     hint: "SELECT * FROM table LIMIT 100",
     browse: "SELECT {columns} FROM {qualified} {clauses} LIMIT {limit};",
     browse_by_kind: &[],
+    count: "SELECT COUNT(*) AS n FROM {qualified};",
     query_form: &[],
     query_template: "",
     browse_form: crate::spec::SQL_BROWSE_FORM,
@@ -92,6 +93,7 @@ const MYSQL_META: DriverMeta = DriverMeta {
     hint: "SELECT * FROM table LIMIT 100",
     browse: "SELECT {columns} FROM {qualified} {clauses} LIMIT {limit};",
     browse_by_kind: &[],
+    count: "SELECT COUNT(*) AS n FROM {qualified};",
     query_form: &[],
     query_template: "",
     browse_form: crate::spec::SQL_BROWSE_FORM,
@@ -535,12 +537,13 @@ impl Connection for MysqlConnection {
     }
 
     async fn plan_row(&mut self, plan: &RowPlan) -> anyhow::Result<String> {
-        Ok(super::rowsql::row_statement(plan, super::rowsql::MYSQL).0)
+        Ok(super::rowsql::row_statement(plan, super::rowsql::MYSQL)?.0)
     }
 
     async fn write_row(&mut self, plan: &RowPlan) -> anyhow::Result<RowOutcome> {
         use mysql_async::TxOpts;
-        let (statement, binds) = super::rowsql::row_statement(plan, super::rowsql::MYSQL);
+        let mode = plan.mode()?;
+        let (statement, binds) = super::rowsql::row_statement(plan, super::rowsql::MYSQL)?;
         let params: Vec<mysql_async::Value> = binds.iter().map(bound).collect();
         // A TRANSACTION, not because two statements run, but because one can
         // still turn out to be wrong about how many rows it hits. Dropped
@@ -556,7 +559,7 @@ impl Connection for MysqlConnection {
         let affected = tx.affected_rows();
         if affected != 1 {
             tx.rollback().await.map_err(|e| anyhow::anyhow!("{e}"))?;
-            anyhow::bail!("that key matched {affected} row(s), not one \u{2014} nothing was written");
+            return Err(super::rowsql::wrong_count(mode, affected));
         }
         tx.commit().await.map_err(|e| anyhow::anyhow!("cannot commit: {e}"))?;
         Ok(RowOutcome { statement, affected })

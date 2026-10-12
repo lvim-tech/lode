@@ -43,7 +43,21 @@ pub enum Target {
         ops: Vec<(String, String)>,
     },
     /// A node of the schema tree.
-    Node { conn: String, name: String, schema: Option<String>, kind: String, has_ddl: bool },
+    Node {
+        conn: String,
+        name: String,
+        schema: Option<String>,
+        kind: String,
+        has_ddl: bool,
+        /// `(op, label)` for each thing this driver can CREATE here — a
+        /// table, a collection. Empty where the driver declares none, and
+        /// the labels are the driver's for the same reason the field menu's
+        /// are: this window has no word for a dialect it has never met.
+        new_ops: Vec<(String, String)>,
+        /// `(op, label)` for what can be done TO this object — dropping it.
+        /// Empty on a node that is not one.
+        object_ops: Vec<(String, String)>,
+    },
     /// A row of the grid: which tab, which row, and whether this result can be
     /// written to at all.
     Row { tab: u64, row: usize, editable: bool },
@@ -99,6 +113,9 @@ pub enum Act {
     /// is less work depends entirely on how many fields are changing.
     EditDoc { tab: u64, row: usize },
     DeleteRow { tab: u64, row: usize },
+    /// A row that is not there yet, so it names no row — only the tab whose
+    /// object it would go into.
+    NewRow { tab: u64 },
     CloseTab(u64),
     CloseOtherTabs(u64),
     DuplicateTab(u64),
@@ -170,7 +187,7 @@ pub fn menu_for(target: &Target) -> Vec<Item> {
                 Item::on("menu.remove", Act::RemoveConnection(n)),
             ]
         }
-        Target::Node { conn, name, schema, kind, has_ddl } => {
+        Target::Node { conn, name, schema, kind, has_ddl, new_ops, object_ops } => {
             let open = Act::OpenNode {
                 conn: conn.clone(),
                 name: name.clone(),
@@ -184,7 +201,7 @@ pub fn menu_for(target: &Target) -> Vec<Item> {
                 kind: kind.clone(),
             };
             let ddl = Act::CopyDdl { conn: conn.clone(), name: name.clone(), schema: schema.clone() };
-            vec![
+            let mut out = vec![
                 Item::on("menu.open", open),
                 Item::on("menu.inside", inside),
                 Item::on("menu.insert_name", Act::InsertIntoEditor(name.clone())),
@@ -196,24 +213,51 @@ pub fn menu_for(target: &Target) -> Vec<Item> {
                 } else {
                     Item::off("menu.copy_ddl", ddl)
                 },
-            ]
+            ];
+            // What is done TO this object first — it is about the thing
+            // that was clicked — and then what is MADE here, which is not.
+            for (op, label) in object_ops {
+                out.push(Item::named(
+                    label.clone(),
+                    Act::Ddl {
+                        conn: conn.clone(),
+                        table: name.clone(),
+                        schema: schema.clone(),
+                        field: String::new(),
+                        op: op.clone(),
+                        index: false,
+                    },
+                ));
+            }
+            // The schema a new object is made in is worked out by the caller,
+            // which is the only side that knows whether this node is a schema
+            // or something inside one.
+            for (op, label) in new_ops {
+                out.push(Item::named(
+                    label.clone(),
+                    Act::Ddl {
+                        conn: conn.clone(),
+                        table: String::new(),
+                        schema: schema.clone(),
+                        field: String::new(),
+                        op: op.clone(),
+                        index: false,
+                    },
+                ));
+            }
+            out
         }
         Target::Field { conn, table, schema, field, index, ops } => {
             let mut out = vec![
                 Item::on("menu.insert_name", Act::InsertIntoEditor(field.clone())),
                 Item::on("menu.copy_name", Act::CopyText(field.clone())),
             ];
-            // Only the ones that make sense for what was clicked: an index has
-            // no type to add and a column is not dropped with `DROP INDEX`.
+            // ALL of them: what fits was decided by the DRIVER's own
+            // `scope` before this was called. This used to read
+            // `if index { op == "drop_index" } else { … }` — a guess from
+            // one op's name, which a dialect's second index operation would
+            // have had offered on columns.
             for (op, label) in ops {
-                let fits = if *index {
-                    op == "drop_index"
-                } else {
-                    op != "drop_index"
-                };
-                if !fits {
-                    continue;
-                }
                 // The DRIVER's label, pushed through rather than looked up:
                 // the catalogue here has no word for a dialect it has never
                 // met, and inventing one is how a client ends up offering
@@ -250,6 +294,15 @@ pub fn menu_for(target: &Target) -> Vec<Item> {
                     Item::on("menu.edit_doc", Act::EditDoc { tab, row })
                 } else {
                     Item::off("menu.edit_doc", Act::EditDoc { tab, row })
+                },
+                // ADDING ONE, beside removing one. The same `editable` —
+                // which is the engine's `caps.edit` and a tab that is an
+                // object — because it is the same promise about the same
+                // table.
+                if *editable {
+                    Item::on("menu.new_row", Act::NewRow { tab })
+                } else {
+                    Item::off("menu.new_row", Act::NewRow { tab })
                 },
                 if *editable {
                     Item::on("menu.delete_row", Act::DeleteRow { tab, row })
@@ -363,21 +416,25 @@ pub fn cell_text(v: &Value) -> String {
 mod tests {
     use super::*;
 
-    /// A COLUMN's menu offers what the driver said it can write, and an
-    /// index's offers only the one thing that applies to an index.
+    /// A FIELD's menu offers what it was GIVEN, and nothing else.
     ///
     /// The labels come from the ENGINE and are pushed through rather than
     /// looked up: this catalogue has no word for a dialect it has never met,
     /// and inventing one is how a client offers `RENAME COLUMN` on a server
     /// that has no such statement.
+    ///
+    /// Which ops reach here is no longer this file's decision either. It used
+    /// to read `if index { op == "drop_index" } else { … }` — a guess from
+    /// one op's name — and the driver now says what each op is done to, so
+    /// the caller sends the ones that apply. What is checked here is that
+    /// every one of them arrives, in order, with its own words.
     #[test]
     fn a_field_offers_the_changes_its_driver_can_write() {
-        let ops = vec![
+        let on_a_column = vec![
             ("add_column".to_string(), "Add a column…".to_string()),
             ("rename_column".to_string(), "Rename this column…".to_string()),
             ("drop_column".to_string(), "Drop this column".to_string()),
             ("create_index".to_string(), "Index this column…".to_string()),
-            ("drop_index".to_string(), "Drop this index".to_string()),
         ];
         let col = menu_for(&Target::Field {
             conn: "c".into(),
@@ -385,27 +442,26 @@ mod tests {
             schema: None,
             field: "email".into(),
             index: false,
-            ops: ops.clone(),
+            ops: on_a_column.clone(),
         });
-        // The two that are always there, then the four that apply to a column.
         let words: Vec<String> = col
             .iter()
             .map(|i| if i.key.is_empty() { i.words.clone() } else { i.key.to_string() })
             .collect();
-        assert_eq!(words.len(), 6, "{words:?}");
-        assert!(words.contains(&"Add a column…".to_string()));
-        assert!(
-            !words.contains(&"Drop this index".to_string()),
-            "a column is not dropped with DROP INDEX"
-        );
+        // The two that are always there, then the four it was given.
+        assert_eq!(words.len(), 2 + on_a_column.len(), "{words:?}");
+        for (_, label) in &on_a_column {
+            assert!(words.contains(label), "{label} is missing from {words:?}");
+        }
 
+        let on_an_index = vec![("drop_index".to_string(), "Drop this index".to_string())];
         let idx = menu_for(&Target::Field {
             conn: "c".into(),
             table: "users".into(),
             schema: None,
             field: "idx_users_email".into(),
             index: true,
-            ops: ops.clone(),
+            ops: on_an_index,
         });
         let words: Vec<String> = idx
             .iter()
@@ -417,18 +473,6 @@ mod tests {
             !words.contains(&"Add a column…".to_string()),
             "an index has no type to add"
         );
-
-        // A driver that declares NOTHING offers nothing but the two that need
-        // no dialect: the name, and a copy of it.
-        let none = menu_for(&Target::Field {
-            conn: "c".into(),
-            table: "t".into(),
-            schema: None,
-            field: "k".into(),
-            index: false,
-            ops: Vec::new(),
-        });
-        assert_eq!(none.len(), 2, "{:?}", none.iter().map(|i| i.key).collect::<Vec<_>>());
     }
 
     #[test]
@@ -471,6 +515,8 @@ mod tests {
             schema: Some("public".into()),
             kind: "table".into(),
             has_ddl: true,
+            new_ops: vec![("create_table".into(), "New table\u{2026}".into())],
+            object_ops: vec![("drop_table".into(), "Drop this table".into())],
         });
         assert!(with.iter().find(|i| i.key == "menu.copy_ddl").unwrap().enabled);
         let without = menu_for(&Target::Node {
@@ -479,9 +525,21 @@ mod tests {
             schema: None,
             kind: "collection".into(),
             has_ddl: false,
+            new_ops: Vec::new(),
+            object_ops: Vec::new(),
         });
         assert!(!without.iter().find(|i| i.key == "menu.copy_ddl").unwrap().enabled);
-        assert_eq!(with.len(), without.len());
+        // A driver that can make a table offers one more line, and a driver
+        // that cannot does not pretend to: the lines are the ENGINE's.
+        // A driver that can make and drop a table offers two more lines, and
+        // one that can do neither does not pretend to: the lines are the
+        // ENGINE's, and so is their order — what is done TO the thing that
+        // was clicked comes before what is made beside it.
+        assert_eq!(with.len(), without.len() + 2);
+        let words: Vec<&str> = with.iter().map(|i| i.words.as_str()).collect();
+        let drop_at = words.iter().position(|w| *w == "Drop this table").expect("the drop");
+        let new_at = words.iter().position(|w| *w == "New table\u{2026}").expect("the new");
+        assert!(drop_at < new_at, "{words:?}");
     }
 
     #[test]

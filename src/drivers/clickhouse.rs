@@ -61,13 +61,25 @@ const CLICKHOUSE_DDL_OPS: &[crate::spec::DdlOp] = &[
         label: "Index these columns\u{2026}",
         template: "ALTER TABLE {qualified} ADD INDEX {index} ({columns}) TYPE minmax GRANULARITY 1;",
         asks: crate::spec::ASK_INDEX,
+        scope: crate::spec::DdlScope::Column,
     },
     crate::spec::DdlOp {
         op: "drop_index",
         label: "Drop this index",
         template: "ALTER TABLE {qualified} DROP INDEX {index};",
         asks: crate::spec::ASK_DROP_INDEX,
+        scope: crate::spec::DdlScope::Index,
     },
+    // ClickHouse's own: a table has an ENGINE, and MergeTree has to be told
+    // what to order by. `tuple()` is how the documentation says "nothing".
+    crate::spec::DdlOp {
+        op: "create_table",
+        label: "New table\u{2026}",
+        template: "CREATE TABLE {qualified} ({columns}) ENGINE = MergeTree() ORDER BY {order};",
+        asks: crate::spec::ASK_NEW_CLICKHOUSE_TABLE,
+        scope: crate::spec::DdlScope::New,
+    },
+    crate::spec::SQL_DDL_COMMON[6],
 ];
 
 const META: DriverMeta = DriverMeta {
@@ -96,6 +108,7 @@ const META: DriverMeta = DriverMeta {
     hint: "SELECT * FROM table LIMIT 100",
     browse: "SELECT {columns} FROM {qualified} {clauses} LIMIT {limit};",
     browse_by_kind: &[],
+    count: "SELECT COUNT(*) AS n FROM {qualified};",
     query_form: &[],
     query_template: "",
     browse_form: crate::spec::SQL_BROWSE_FORM,

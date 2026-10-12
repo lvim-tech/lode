@@ -83,6 +83,7 @@ const META: DriverMeta = DriverMeta {
     hint: "SELECT * FROM table LIMIT 100",
     browse: "SELECT * FROM {qualified} {clauses} LIMIT {limit};",
     browse_by_kind: &[],
+    count: "SELECT COUNT(*) AS n FROM {qualified};",
     query_form: &[],
     query_template: "",
     browse_form: SQL_BROWSE_FORM,

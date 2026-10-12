@@ -56,6 +56,45 @@ pub trait Driver: Send + Sync {
     fn writes(&self, statement: &str) -> bool {
         default_sql_writes(statement)
     }
+
+    /// Does this statement change what the SCHEMA TREE would show?
+    ///
+    /// A third question, and not the other two: an `INSERT` writes and leaves
+    /// the tree alone, a `CREATE TABLE` is not dangerous and changes it. Every
+    /// client read the tree once and then showed a table that was no longer
+    /// there — or did not show one that was, which is what made creating a
+    /// collection look as though nothing had happened.
+    ///
+    /// Defaults to SQL's own verbs. A store whose language is not SQL says so
+    /// itself, because only it knows which of its commands make and unmake
+    /// the things its tree is a list of.
+    fn changes_schema(&self, statement: &str) -> bool {
+        default_sql_changes_schema(statement)
+    }
+}
+
+/// Does this SQL change the shape of the database rather than its contents?
+///
+/// The leading verb of any statement in the batch. `CREATE`, `DROP`, `ALTER`,
+/// `RENAME` and `TRUNCATE` are the ones that do — truncate because a client
+/// shows row counts beside a table, and a table that still exists with
+/// nothing in it is a different answer from the one on screen.
+pub fn default_sql_changes_schema(statement: &str) -> bool {
+    statement
+        .lines()
+        .map(|l| match l.find("--") {
+            Some(i) => &l[..i],
+            None => l,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|s| {
+            let first = s.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+            matches!(first.as_str(), "create" | "drop" | "alter" | "rename" | "truncate" | "comment")
+        })
 }
 
 /// Does this SQL change anything? Reads the leading verb of each statement in

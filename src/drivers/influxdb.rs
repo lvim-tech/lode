@@ -66,6 +66,10 @@ const META: DriverMeta = DriverMeta {
     hint: "from(bucket: \"b\") |> range(start: -1h)",
     browse: "from(bucket: \"{schema}\") |> range(start: -1h) |> filter(fn: (r) => r._measurement == \"{name}\")",
     browse_by_kind: &[],
+    // A time series is counted WITHIN a window. A total over all time is not
+    // a question this engine answers cheaply, and a windowed number shown
+    // under a "total" heading would be wrong rather than approximate.
+    count: "",
     query_form: &[],
     query_template: "",
     browse_form: &[],

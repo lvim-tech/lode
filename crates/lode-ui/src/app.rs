@@ -355,6 +355,7 @@ const GLYPHS: &[(&str, &str)] = &[
     ("\u{f0ce}", "T"),
     ("\u{f06e}", "V"),
     ("\u{f070}", "-"),
+    ("\u{f1f8}", "del"),
     ("\u{f0d7}", "v"),
     ("\u{f0d9}", "<"),
     ("\u{f0da}", ">"),
@@ -994,28 +995,11 @@ struct DdlForm {
     asks: Vec<lode_proto::DdlAsk>,
     /// One per ask; meaningful only where the ask is a flag.
     flags: Vec<bool>,
-}
-
-/// What a flag contributes to its template when it is ON.
-///
-/// SQL wants the word and JSON wants a boolean, and which of the two this is
-/// can be read off the template rather than configured: a hole that sits
-/// inside quotes or beside a colon is in a command document. The one word
-/// per key is kept here rather than in the driver because it is a property
-/// of the template, and the template is right next to it.
-fn flag_word(meta: &lode_proto::DriverMeta, key: &str, on: bool) -> String {
-    let json = meta
-        .ddl_ops
-        .iter()
-        .any(|d| {
-            d.template.trim_start().starts_with('{')
-                && d.template.contains(&format!("{{{key}}}"))
-        });
-    match (json, on) {
-        (true, on) => on.to_string(),
-        (false, true) => key.to_uppercase(),
-        (false, false) => String::new(),
-    }
+    /// A REPEATING GROUP's rows, by the index of the ask that declared it:
+    /// for each row, one flag per flag the row asks for. How many rows there
+    /// are is the length of this; what is typed in them lives in `inputs`,
+    /// under `ddl-{ask}-{row}-{field}`, like every other box here.
+    rows: std::collections::BTreeMap<usize, Vec<Vec<bool>>>,
 }
 
 /// What an outstanding request was for.
@@ -1134,7 +1118,14 @@ enum Pending {
     Indexes { tab: u64 },
     Ddl { tab: u64 },
     /// A write the engine has been asked to DESCRIBE, not to do.
-    RowPlan { tab: u64, row: usize, key: Vec<(String, Value)>, set: Vec<(String, Value)>, delete: bool },
+    RowPlan {
+        tab: u64,
+        row: usize,
+        key: Vec<(String, Value)>,
+        set: Vec<(String, Value)>,
+        delete: bool,
+        insert: bool,
+    },
     /// The same write, confirmed.
     RowApply { tab: u64 },
 }
@@ -2115,6 +2106,27 @@ impl Workspace {
                 // told. Before this the state arrived, found no tab, returned,
                 // and the task counted upwards until the window closed; and
                 // `pump()` keeps repainting while any task runs.
+                // THE TREE IS NOW WRONG, and the engine says so. Re-read it
+                // for the connection this ran on: a collection somebody just
+                // made is not in the list anybody is looking at, and a client
+                // that waits to be told to refresh is a client that shows a
+                // table which is no longer there.
+                if st.schema_changed && st.state == "done" {
+                    let conn = self
+                        .calls
+                        .get(&st.call_id)
+                        .and_then(|tab| self.tabs.iter().find(|t| t.id == *tab))
+                        .map(|t| t.conn_name.clone());
+                    if let Some(name) = conn {
+                        if let Some(id) = self.live(&name).map(|l| l.conn_id) {
+                            self.ask(
+                                Pending::Structure { name },
+                                "schema.structure",
+                                json!({ "conn_id": id }),
+                            );
+                        }
+                    }
+                }
                 let Some(&tab_id) = self.calls.get(&st.call_id) else {
                     if let crate::workspace::Settle::Finished(err) =
                         crate::workspace::task_settled(&st.state, st.error.as_deref())
@@ -2833,7 +2845,7 @@ impl Workspace {
                     t.ddl = ddl;
                 }
             }
-            Pending::RowPlan { tab, row, key, set, delete } => {
+            Pending::RowPlan { tab, row, key, set, delete, insert } => {
                 // The statement held here is the ENGINE's. A client that showed
                 // its own guess and then sent something else would be asking
                 // about one thing and doing another.
@@ -2844,19 +2856,37 @@ impl Workspace {
                     .to_string();
                 let reason = v.get("reason").and_then(|r| r.as_str()).map(str::to_string);
                 if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
-                    t.pending_write = Some(PendingWrite { statement, reason, key, set, delete, row });
+                    t.pending_write =
+                        Some(PendingWrite { statement, reason, key, set, delete, insert, row });
                     // The boxes close once the engine has described the write:
                     // what is on screen from here is the PLAN and the question
                     // about it, not the typing that produced it.
                     t.editing = None;
                     t.editing_doc = None;
+                    // The new-row form closes the same way — and is put BACK
+                    // if the question is answered with Cancel, with what was
+                    // typed still in it. See `write_card`.
+                    t.inserting = false;
                 }
             }
             Pending::RowApply { tab } => {
                 let n = v.get("affected").and_then(|a| a.as_u64()).unwrap_or(0);
                 self.toast(format!("{n} row(s) written"), false);
+                let mut written = Vec::new();
                 if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
-                    t.pending_write = None;
+                    written = t
+                        .pending_write
+                        .take()
+                        .filter(|p| p.insert)
+                        .map(|p| p.set.iter().map(|(c, _)| c.clone()).collect())
+                        .unwrap_or_default();
+                    t.inserting = false;
+                }
+                // A row that WENT IN leaves its form empty: the next new row
+                // is a new row, and the likeliest thing to do after adding one
+                // is to add another, not to add the same one again.
+                for c in written {
+                    self.inputs.remove(&(tab, format!("new-{c}")));
                 }
                 // Read it back rather than patching the grid from what we sent:
                 // a column with a default, a trigger or a type coercion means
@@ -4187,10 +4217,20 @@ impl Workspace {
     /// Open the connection window. Editing passes what is stored; adding passes
     /// nothing and the driver's own defaults fill the fields.
     fn open_form(&mut self, existing: Option<(String, String, Value)>, cx: &mut Context<Self>) {
-        // Already open: nothing is gained by a second one, and two would fight
-        // over the same saved connection.
-        if self.form_window.is_some() {
-            return;
+        // STILL OPEN? Ask the window, not a flag.
+        //
+        // A window closed by the WINDOW MANAGER — the title bar's cross, a
+        // keybinding, a tiling rule — never tells this side, so the handle
+        // stayed set and every later click did nothing at all, for the rest
+        // of the session. `update` is the question: it fails when the window
+        // is gone. And when it is still there, the useful answer is not
+        // silence but the window itself, brought to the front.
+        // Two connection windows would fight over the same saved connection.
+        if let Some(h) = self.form_window.clone() {
+            if h.update(cx, |_, window, _| window.activate_window()).is_ok() {
+                return;
+            }
+            self.form_window = None;
         }
         let drivers = self.hello.as_ref().map(|h| h.drivers.clone()).unwrap_or_default();
         let tunnel_profiles = self.profile_names("tunnel");
@@ -4275,8 +4315,19 @@ impl Workspace {
         existing: Option<(String, Value)>,
         cx: &mut Context<Self>,
     ) {
-        if self.profile_window.is_some() {
-            return;
+        // STILL OPEN? Ask the window, not a flag.
+        //
+        // A window closed by the WINDOW MANAGER — the title bar's cross, a
+        // keybinding, a tiling rule — never tells this side, so the handle
+        // stayed set and every later click did nothing at all, for the rest
+        // of the session. `update` is the question: it fails when the window
+        // is gone. And when it is still there, the useful answer is not
+        // silence but the window itself, brought to the front.
+        if let Some(h) = self.profile_window.clone() {
+            if h.update(cx, |_, window, _| window.activate_window()).is_ok() {
+                return;
+            }
+            self.profile_window = None;
         }
         // Who depends on it, asked BEFORE the window opens, so the window can
         // say so before anything is changed rather than after.
@@ -4322,8 +4373,19 @@ impl Workspace {
     /// Everything it needs is handed over, so the window has no engine of its
     /// own — the same arrangement as the connection and tunnel windows.
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
-        if self.settings_window.is_some() {
-            return;
+        // STILL OPEN? Ask the window, not a flag.
+        //
+        // A window closed by the WINDOW MANAGER — the title bar's cross, a
+        // keybinding, a tiling rule — never tells this side, so the handle
+        // stayed set and every later click did nothing at all, for the rest
+        // of the session. `update` is the question: it fails when the window
+        // is gone. And when it is still there, the useful answer is not
+        // silence but the window itself, brought to the front.
+        if let Some(h) = self.settings_window.clone() {
+            if h.update(cx, |_, window, _| window.activate_window()).is_ok() {
+                return;
+            }
+            self.settings_window = None;
         }
         self.ask_profiles();
         // What the wallet is, asked when the window that shows it opens —
@@ -6372,10 +6434,134 @@ impl Workspace {
             "delete": delete,
         });
         self.ask(
-            Pending::RowPlan { tab: tab_id, row, key, set, delete },
+            Pending::RowPlan { tab: tab_id, row, key, set, delete, insert: false },
             "row.write",
             params,
         );
+    }
+
+    /// Ask the ENGINE about a NEW row. Nothing is written by this either.
+    ///
+    /// A box left EMPTY IS LEFT OUT of the row rather than sent as an empty
+    /// string, and that is the whole difference between a form and an INSERT
+    /// somebody has to write by hand: a column nobody filled in takes its
+    /// DEFAULT, which is how an auto-generated key stays the server's to
+    /// generate. `null` typed into a box is the other thing — an explicit
+    /// NULL, the same word the cell editor has always taken.
+    fn propose_insert(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else { return };
+        let tab = &self.tabs[idx];
+        if !self.meta(&tab.driver).map_or(false, |m| m.caps.edit) {
+            self.toast(format!("the {} driver does not edit rows", tab.driver), true);
+            return;
+        }
+        let Some((name, schema)) = tab.object.clone() else {
+            self.toast(self.tr("toast.not_an_object").to_string(), true);
+            return;
+        };
+        let Some(conn_id) = self.live(&tab.conn_name).map(|l| l.conn_id) else {
+            self.toast(format!("{} is not connected", tab.conn_name), true);
+            return;
+        };
+        let cols: Vec<String> = tab.meta_columns.iter().map(|c| c.name.clone()).collect();
+        let mut set: Vec<(String, Value)> = Vec::new();
+        for c in cols {
+            let Some(input) = self.inputs.get(&(tab_id, format!("new-{c}"))) else { continue };
+            let typed = input.read(cx).text().to_string();
+            if typed.is_empty() {
+                continue;
+            }
+            // No `was` to take a type from — there is no row yet — so what was
+            // typed travels as what it is and the column it lands in decides
+            // what it means. That is what the server does with a literal.
+            set.push((c, parse_cell(&typed, None)));
+        }
+        if set.is_empty() {
+            self.toast(self.tr("toast.row_is_empty").to_string(), true);
+            return;
+        }
+        self.ask(
+            Pending::RowPlan {
+                tab: tab_id,
+                row: 0,
+                key: Vec::new(),
+                set: set.clone(),
+                delete: false,
+                insert: true,
+            },
+            "row.write",
+            json!({
+                "conn_id": conn_id,
+                "obj": { "name": name, "schema": schema },
+                "key": [],
+                "set": set,
+                "insert": true,
+            }),
+        );
+    }
+
+    /// Open the form for a new row: one box per column of the OBJECT.
+    ///
+    /// Per column of the object and not of the RESULT: a browse that selected
+    /// three columns is still an insert into a table of ten, and the seven it
+    /// did not ask for are exactly the ones somebody needs a box for.
+    fn begin_insert(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else { return };
+        if !self.meta(&self.tabs[idx].driver).map_or(false, |m| m.caps.edit) {
+            let d = self.tabs[idx].driver.clone();
+            self.toast(format!("the {d} driver does not edit rows"), true);
+            return;
+        }
+        if self.tabs[idx].object.is_none() {
+            self.toast(self.tr("toast.not_an_object").to_string(), true);
+            return;
+        }
+        if self.tabs[idx].meta_columns.is_empty() {
+            self.toast(self.tr("toast.no_columns_yet").to_string(), true);
+            return;
+        }
+        let colors = input_colors(&self.theme);
+        let cols: Vec<(String, String)> = self.tabs[idx]
+            .meta_columns
+            .iter()
+            .map(|c| (c.name.clone(), c.type_name.clone()))
+            .collect();
+        for (name, type_name) in cols {
+            // The TYPE as the placeholder: an empty box says what the column
+            // will take, and the box is empty for the reason that matters —
+            // empty means "leave this one to the table".
+            let input = cx.new(|cx| TextInput::new(cx, type_name, colors));
+            self.inputs.insert((tab_id, format!("new-{name}")), input);
+        }
+        // ONE EDITOR AT A TIME, the same rule as the cell card and the
+        // document card: two boxes offering to write the same object is a
+        // question about which Save belongs to which.
+        self.cell_editor = None;
+        self.doc_editor = None;
+        self.doc_whole = false;
+        if let Some(tb) = self.tabs.get_mut(idx) {
+            tb.editing = None;
+            tb.editing_doc = None;
+            tb.inserting = true;
+        }
+        cx.notify();
+    }
+
+    /// Close the new-row form, and throw away what was typed in it.
+    fn leave_insert(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let cols: Vec<String> = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.meta_columns.iter().map(|c| c.name.clone()).collect())
+            .unwrap_or_default();
+        for c in cols {
+            self.inputs.remove(&(tab_id, format!("new-{c}")));
+        }
+        if let Some(tb) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tb.inserting = false;
+        }
+        cx.notify();
     }
 
     /// Repeat the write the engine described, with `confirm`.
@@ -6394,6 +6580,7 @@ impl Workspace {
                 "key": p.key,
                 "set": p.set,
                 "delete": p.delete,
+                "insert": p.insert,
                 "confirm": true,
             }),
         );
@@ -6952,10 +7139,23 @@ impl Workspace {
 
     /// The schema changes this connection's driver can write out, as
     /// `(op, label)`.
-    fn ddl_ops(&self, conn: &str) -> Vec<(String, String)> {
+    /// The schema changes this connection's driver can write out for ONE
+    /// kind of thing, as `(op, label)`.
+    ///
+    /// Filtered by what the DRIVER said each op is done to. The client used
+    /// to decide this itself — `if index { op == "drop_index" } else { … }`
+    /// — which is a guess from one op's name, and a dialect that declared a
+    /// second index operation would have had it offered on columns.
+    fn ddl_ops_for(&self, conn: &str, scope: lode_proto::DdlScope) -> Vec<(String, String)> {
         self.live(conn)
             .and_then(|l| self.meta(&l.driver))
-            .map(|m| m.ddl_ops.iter().map(|d| (d.op.clone(), d.label.clone())).collect())
+            .map(|m| {
+                m.ddl_ops
+                    .iter()
+                    .filter(|d| d.scope == scope)
+                    .map(|d| (d.op.clone(), d.label.clone()))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -7013,7 +7213,15 @@ impl Workspace {
                     .replace("{index}", &index_name)
             })
             .collect();
-        for (i, _) in spec.asks.iter().enumerate() {
+        let mut rows: std::collections::BTreeMap<usize, Vec<Vec<bool>>> = Default::default();
+        for (i, a) in spec.asks.iter().enumerate() {
+            if let lode_proto::AskKind::Rows { row } = &a.kind {
+                // ONE row to start with. A group that starts empty is a form
+                // with nothing in it and a `+` nobody has noticed yet.
+                rows.insert(i, vec![vec![false; row.asks.len()]]);
+                self.ddl_row_inputs(i, 0, row, cx);
+                continue;
+            }
             let input = cx.new(|cx| {
                 let mut x = TextInput::new(cx, "", input_colors(&self.theme));
                 x.set_text(values[i].clone(), cx);
@@ -7030,8 +7238,27 @@ impl Workspace {
             label: spec.label.clone(),
             asks: spec.asks.clone(),
             flags: spec.asks.iter().map(|_| false).collect(),
+            rows,
         });
         cx.notify();
+    }
+
+    /// The boxes of ONE row of a repeating group.
+    ///
+    /// Keyed by ask, row and field, so a row added at the bottom cannot take
+    /// over the boxes of the row above it — which is what keying by position
+    /// alone would do the moment a row in the middle is removed.
+    fn ddl_row_inputs(&mut self, ask: usize, row_ix: usize, row: &lode_proto::DdlRow, cx: &mut Context<Self>) {
+        for f in &row.asks {
+            let suggest = f.suggest.clone();
+            let input = cx.new(|cx| {
+                let mut x = TextInput::new(cx, "", input_colors(&self.theme));
+                x.set_text(suggest, cx);
+                x
+            });
+            self.inputs
+                .insert((0, format!("ddl-{ask}-{row_ix}-{}", f.key)), input);
+        }
     }
 
     /// Render the filled-in statement into the editor.
@@ -7046,10 +7273,47 @@ impl Workspace {
         // for SQL, `true` for a JSON command — and nothing when it is off.
         let mut values: Vec<(String, String)> = Vec::new();
         for (i, a) in form.asks.iter().enumerate() {
-            let text = match a.kind {
-                lode_proto::AskKind::Flag => {
-                    let on = form.flags.get(i).copied().unwrap_or(false);
-                    flag_word(&meta, a.key.as_str(), on)
+            let text = match &a.kind {
+                // The WORDS ARE THE DRIVER'S: `UNIQUE`, ` NOT NULL`, or
+                // `true` for a command document. This client used to work
+                // them out from the key, which was right for `unique` and
+                // wrong for everything else there was ever going to be.
+                lode_proto::AskKind::Flag { on, off } => {
+                    let set = form.flags.get(i).copied().unwrap_or(false);
+                    if set { on.clone() } else { off.clone() }
+                }
+                // A repeating group is rendered with the row template the
+                // driver declared, and joined the way it said to join it.
+                lode_proto::AskKind::Rows { row } => {
+                    let rows = form.rows.get(&i).cloned().unwrap_or_default();
+                    let filled: Vec<Vec<(String, String)>> = rows
+                        .iter()
+                        .enumerate()
+                        .map(|(r, flags)| {
+                            row.asks
+                                .iter()
+                                .enumerate()
+                                .map(|(fi, f)| {
+                                    let v = match &f.kind {
+                                        lode_proto::AskKind::Flag { on, off } => {
+                                            if flags.get(fi).copied().unwrap_or(false) {
+                                                on.clone()
+                                            } else {
+                                                off.clone()
+                                            }
+                                        }
+                                        _ => self
+                                            .inputs
+                                            .get(&(0, format!("ddl-{i}-{r}-{}", f.key)))
+                                            .map(|x| x.read(cx).text().to_string())
+                                            .unwrap_or_default(),
+                                    };
+                                    (f.key.clone(), v)
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    lode_proto::render_ddl_rows(row, &filled)
                 }
                 _ => self
                     .inputs
@@ -7058,6 +7322,28 @@ impl Workspace {
                     .unwrap_or_default(),
             };
             values.push((a.key.clone(), text));
+        }
+        // AN OBJECT THAT DOES NOT EXIST YET is named by the ask called
+        // `name`, and that name is what `{qualified}` is built from — the
+        // engine says so with `creates`, because the alternative is a client
+        // writing `CREATE TABLE .users`.
+        let creates = meta
+            .ddl_ops
+            .iter()
+            .find(|d| d.op == op)
+            .is_some_and(|d| d.scope == lode_proto::DdlScope::New);
+        let table = if creates {
+            values
+                .iter()
+                .find(|(k, _)| k == "name")
+                .map(|(_, v)| v.trim().to_string())
+                .unwrap_or_default()
+        } else {
+            table
+        };
+        if creates && table.is_empty() {
+            self.toast(self.tr("ddl.needs_name"), true);
+            return;
         }
         let Some(stmt) = lode_proto::render_ddl(&meta, &op, &table, schema.as_deref(), &values)
         else {
@@ -7069,6 +7355,16 @@ impl Workspace {
         };
         self.ddl = None;
         let conn = conn.as_str();
+        // A STRUCTURED DRIVER HAS NO EDITOR TO WRITE INTO.
+        //
+        // Mongo's tab is a form — Filter, Project, Sort, Limit — and the
+        // statement box is drawn only for the drivers whose language is
+        // typed. So a command document written "into the editor" went into a
+        // box nobody draws, and creating a collection did nothing anybody
+        // could see. It goes in front of the person instead, as the card
+        // that already exists for a statement waiting to be read: the same
+        // promise either way, which is that nothing runs unread.
+        let structured = meta.is_structured();
         // INTO THE ACTIVE TAB, or a new one when there is nothing to put it
         // in: a statement written into a tab that is showing a result replaces
         // what was being read, which is somebody's place in a page of rows.
@@ -7079,11 +7375,18 @@ impl Workspace {
             .map(|t| t.id);
         match target {
             Some(id) => {
-                if let Some(ed) = self.editors.get(&id).cloned() {
-                    ed.update(cx, |e, cx| e.set_text(&stmt, cx));
-                }
-                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
-                    t.sql = stmt.clone();
+                if structured {
+                    let read_it = self.tr("ddl.read_it");
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                        t.confirm = Some((stmt.clone(), read_it.to_string()));
+                    }
+                } else {
+                    if let Some(ed) = self.editors.get(&id).cloned() {
+                        ed.update(cx, |e, cx| e.set_text(&stmt, cx));
+                    }
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                        t.sql = stmt.clone();
+                    }
                 }
             }
             None => {
@@ -7096,6 +7399,9 @@ impl Workspace {
                 let mut tab =
                     Tab::new(id, conn.to_string(), driver, title, meta.as_ref());
                 tab.sql = stmt.clone();
+                if structured {
+                    tab.confirm = Some((stmt.clone(), self.tr("ddl.read_it").to_string()));
+                }
                 self.tabs.push(tab);
                 self.active = self.tabs.len() - 1;
                 let hint = meta.as_ref().map(|m| m.hint.clone()).unwrap_or_default();
@@ -7103,7 +7409,7 @@ impl Workspace {
                 crate::workspace::mru_touch(&mut self.mru, id);
             }
         }
-        self.status = "written into the editor \u{2014} read it before you run it".into();
+        self.status = self.tr("ddl.written").to_string();
         self.remember();
         cx.notify();
     }
@@ -7600,6 +7906,55 @@ impl Workspace {
     /// is visible WITHOUT hovering (hover brightens it rather than revealing
     /// it), and the clickable square is bigger than the glyph, because a target
     /// the size of its own drawing is a target people miss.
+    /// ONE ACTION ON A ROW, as a glyph with its sentence on hover.
+    ///
+    /// The words are in the catalogue and the glyph is not a decoration: a
+    /// row that carries three of these carries them on every row, so what is
+    /// spent on them is spent down the whole view.
+    ///
+    /// `occlude`, every one of them: the row underneath opens and closes the
+    /// record, and without it the click passed through and the actions were
+    /// three more places to toggle it.
+    fn row_action(
+        &self,
+        id: String,
+        glyph: &'static str,
+        key: &'static str,
+        colour: Rgba,
+        click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(SharedString::from(id))
+            .flex_none()
+            .cursor_pointer()
+            .occlude()
+            .tooltip(self.tip(key, None))
+            .hover(|d| d.bg(self.t().hover_mark()))
+            .child(self.action_tight(glyph, colour))
+            .on_click(click)
+    }
+
+    /// A TICK that can be pressed. One definition, because the form draws one
+    /// per flag and one per flag of every row, and two drawings of a tick
+    /// are two chances for them to disagree about what "on" looks like.
+    fn tick_el(
+        &self,
+        id: String,
+        on: bool,
+        click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (t, ms) = (self.t(), self.scale);
+        div()
+            .id(SharedString::from(id))
+            .px_1()
+            .flex_none()
+            .cursor_pointer()
+            .text_size(ms.small())
+            .text_color(if on { t.accent() } else { t.muted() })
+            .child(if on { "\u{f14a}" } else { "\u{f0c8}" })
+            .on_click(click)
+    }
+
     /// `action_el`, in a box as narrow as the glyph allows.
     ///
     /// For a row where every pixel is contested. In the tab strip the cross in
@@ -8705,7 +9060,7 @@ impl Workspace {
         // one list, because a deep tree is exactly what pushes a heading off the
         // top of a panel that is not scrolling.
         let mut list = self.panel_list("connections-list");
-        list = list.child(self.section(&format!(
+        list = list.child(self.divider_section(&format!(
             "{} ({connected} {} · {} {})",
             self.lang.tr("panel.connections"),
             self.lang.tr("panel.connected"),
@@ -8975,7 +9330,14 @@ impl Workspace {
         // two connections can be browsed at once — which is why a tab carries
         // its connection.
         for live in &self.conns {
-            list = list.child(self.section(&live.name));
+            // A RULE above the connection's name, not another quiet heading.
+            //
+            // Everything under it — its dashboards, its saved queries, its
+            // schema — is headed the same way, so a column of six headings in
+            // one weight said nothing about which of them starts a new
+            // CONNECTION and which is a part of the one above. The name is
+            // the only one of them that changes subject.
+            list = list.child(self.divider_section(&live.name));
             if live.nodes.is_empty() {
                 list = list.child(div().px_2().child(self.small(self.tr("panel.loading"), t.muted())));
             }
@@ -9316,13 +9678,32 @@ impl Workspace {
                         .map_or(false, |m| m.caps.ddl)
                         && is_object;
                     move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        // WHERE a new table would go: inside this node when
+                        // it is a schema, beside it when it is something in
+                        // one. Only this side knows which, because only this
+                        // side knows what was clicked.
+                        let into = if kd == "schema" || kd == "database" {
+                            Some(n.clone())
+                        } else {
+                            sc.clone()
+                        };
+                        let new_ops = this.ddl_ops_for(&c, lode_proto::DdlScope::New);
+                        // What can be done TO this object — dropping it. Only on
+                        // something that IS one: a schema is not dropped from here.
+                        let object_ops = if is_object {
+                            this.ddl_ops_for(&c, lode_proto::DdlScope::Object)
+                        } else {
+                            Vec::new()
+                        };
                         this.open_menu(
                             crate::menu::Target::Node {
                                 conn: c.clone(),
                                 name: n.clone(),
-                                schema: sc.clone(),
+                                schema: into,
                                 kind: kd.clone(),
                                 has_ddl,
+                                new_ops,
+                                object_ops,
                             },
                             ev.position,
                             cx,
@@ -9558,7 +9939,7 @@ impl Workspace {
                                     c.name.clone(),
                                 );
                                 move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                    let ops = this.ddl_ops(&cn);
+                                    let ops = this.ddl_ops_for(&cn, lode_proto::DdlScope::Column);
                                     if ops.is_empty() {
                                         return;
                                     }
@@ -9904,6 +10285,7 @@ impl Workspace {
         let (t, ms) = (self.t(), self.scale);
         let p = tab.pending_write.as_ref()?;
         let tab_id = tab.id;
+        let was_new = p.insert;
 let mut ask = div()
                 .flex()
                 .flex_col()
@@ -9941,7 +10323,13 @@ let mut ask = div()
                             // the window is in: they were written out in
                             // English here, and an `if` is not a literal so
                             // the catalogue guardrail never saw them.
-                            if p.delete { self.tr("write.delete_it") } else { self.tr("ui.save") },
+                            if p.delete {
+                                self.tr("write.delete_it")
+                            } else if p.insert {
+                                self.tr("write.insert_it")
+                            } else {
+                                self.tr("ui.save")
+                            },
                             Btn::Danger,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -9954,6 +10342,13 @@ let mut ask = div()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(tb) = this.tabs.iter_mut().find(|x| x.id == tab_id) {
                                     tb.pending_write = None;
+                                    // Back to the form, with everything still
+                                    // in it. "Not that statement" is almost
+                                    // never "not that row", and retyping ten
+                                    // boxes to change one of them is the
+                                    // behaviour of a program nobody trusts
+                                    // with the eleventh.
+                                    tb.inserting = was_new;
                                 }
                                 cx.notify();
                             })),
@@ -10186,6 +10581,23 @@ let mut ask = div()
                         this.save_chart(cx);
                         cx.notify();
                     })),
+            );
+        }
+        // ADDING A ROW, where the engine says a row can be written and this
+        // tab is a table rather than a statement. Not drawn at all where it
+        // cannot work: a tab showing a join has nothing to add a row TO, and
+        // an off button there would be a question with no answer.
+        if tab.object.is_some()
+            && !tab.meta_columns.is_empty()
+            && self.meta(&tab.driver).map_or(false, |m| m.caps.edit)
+        {
+            let tab_id = tab.id;
+            views = views.child(
+                btn(t, ms, "new-row", self.tr("result.new_row"), Btn::Link).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.begin_insert(tab_id, cx);
+                    }),
+                ),
             );
         }
         views = views.child(
@@ -10427,6 +10839,7 @@ let mut ask = div()
         body = body.children(self.write_card(tab, cx));
         body = body.children(self.cell_card(tab, cx));
         body = body.children(self.doc_card(tab, cx));
+        body = body.children(self.insert_card(tab, cx));
         body.into_any_element()
     }
 
@@ -12354,7 +12767,7 @@ let mut ask = div()
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                            let ops = this.ddl_ops(&cn);
+                            let ops = this.ddl_ops_for(&cn, lode_proto::DdlScope::Column);
                             if ops.is_empty() || tbl.is_empty() {
                                 return;
                             }
@@ -12419,7 +12832,7 @@ let mut ask = div()
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                let ops = this.ddl_ops(&cn);
+                                let ops = this.ddl_ops_for(&cn, lode_proto::DdlScope::Index);
                                 if ops.is_empty() || tbl.is_empty() {
                                     return;
                                 }
@@ -13503,35 +13916,67 @@ let mut ask = div()
         // The arithmetic has no axis: `hbar` is given a total, what is shown
         // and where it is, and answers with a thumb.
         let bar = crate::workspace::hbar(total, shown, f32::from(handle.offset().y));
+        // The content is held in a COLUMN of its own, and the scroller in it
+        // is the column's one item. Handed straight to the row instead, the
+        // scroller is a row item whose height is its content — all hundred
+        // rows of it — so it grows past the pane and scrolls nothing, which
+        // is the same fault one axis over that this area has had twice.
+        let group = SharedString::from(format!("{id}-scroller"));
         let row = div()
+            .group(group.clone())
+            // What the bar is positioned against. It lies OVER the content,
+            // so a column of rows is not narrowed by three pixels of
+            // furniture that is only wanted while somebody is scrolling.
+            .relative()
             .flex()
             .size_full()
             .min_h_0()
-            .child(div().flex_1().min_w_0().min_h_0().child(inner));
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(inner),
+            );
         let Some(b) = bar else {
             return row.into_any_element();
         };
         let (frac, at) = (b.frac, b.at);
         let dragging = self.vbar_drag.get();
+        // THIN AND SEE-THROUGH. A bar is furniture: it says where in the
+        // content this is, and the content is what somebody came to read. So
+        // it is the accent at a third of its weight, thickening under the
+        // pointer and again while it is being dragged — and there is no
+        // track behind it at all.
+        let thumb = Rgba {
+            a: if dragging { 0.85 } else { 0.35 },
+            ..t.accent()
+        };
         let row = row.child(
             div()
                 .id(SharedString::from(format!("{id}-vbar")))
+                .absolute()
+                .top_0()
+                .right_0()
+                .h_full()
+                .w(px(ms.hbar_h()))
                 .flex()
                 .flex_col()
-                .flex_none()
-                // Grabbable, not hairline: a bar the width of its own drawing
-                // is a bar people miss. Derived, so it holds at every text size.
-                .w(px(ms.hbar_h() * 2.0))
-                .h_full()
-                .bg(t.status())
                 .cursor_pointer()
+                // SHOWN WHILE THE POINTER IS HERE. A bar answers "where am I
+                // and is there more", which is a question people have while
+                // they are reading this box and not while they are reading
+                // another one. The bar is inside the group it reacts to, so
+                // moving onto it to drag it does not lose the hover — the
+                // mistake the tree's own links made.
+                .when(!dragging, |d| {
+                    d.invisible().group_hover(group.clone(), |d| d.visible())
+                })
                 .child(div().h(gpui::relative(at)).w_full())
-                .child(
-                    div()
-                        .h(gpui::relative(frac))
-                        .w_full()
-                        .bg(if dragging { t.fg() } else { t.accent() }),
-                )
+                .child(div().h(gpui::relative(frac)).w_full().bg(thumb))
                 // Pressing anywhere on the track jumps there, which is what a
                 // press on a scrollbar's empty half should do anyway.
                 .on_mouse_down(
@@ -13547,7 +13992,7 @@ let mut ask = div()
                 ),
         );
         // The move and the release are on the WHOLE view, not on the bar: a
-        // drag that stopped the moment the pointer left a twelve-pixel strip
+        // drag that stopped the moment the pointer left a six-pixel strip
         // would be a drag nobody could finish.
         row.on_mouse_move(cx.listener({
             let h = handle.clone();
@@ -13703,35 +14148,53 @@ let mut ask = div()
                     // is already editable by clicking it; this is the other
                     // half of the same offer, so the view somebody reads in
                     // never decides what they are allowed to change.
+                    // ICONS, not three sentences. "Edit the whole row" and
+                    // "copy" at the end of every record was a column of words
+                    // as wide as the words, repeated down the view — and a
+                    // third one for removing a row would have made it wider
+                    // still. A glyph each, with the sentence on hover.
                     .children(can_write.then(|| {
-                        btn(t, ms, format!("dedit-{tab_id}-{i}"), self.tr("ui.edit_row"), Btn::Link)
-                            .flex_none()
-                            // THE ROW UNDERNEATH OPENS AND CLOSES THE RECORD,
-                            // and without this it did that instead: the click
-                            // passed through the link to the row, so the two
-                            // links on every document behaved as two more
-                            // places to toggle it.
-                            .occlude()
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                        self.row_action(
+                            format!("dedit-{tab_id}-{i}"),
+                            "\u{f044}",
+                            "ui.edit_row",
+                            t.muted(),
+                            cx.listener(move |this, _, _, cx| {
                                 this.begin_doc_edit(tab_id, i, true, cx);
-                            }))
+                            }),
+                        )
                     }))
-                    .child(
-                        btn(t, ms, format!("dcopy-{tab_id}-{i}"), self.tr("ui.copy"), Btn::Link)
-                            .flex_none()
-                            .occlude()
-                            .on_click(cx.listener({
-                                let text = serde_json::to_string_pretty(&doc)
-                                    .unwrap_or_else(|_| "{}".into());
-                                move |this, _, _, cx| {
-                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                        text.clone(),
-                                    ));
-                                    this.toast(this.tr("toast.copied").to_string(), false);
-                                    cx.notify();
-                                }
-                            })),
-                    )
+                    .child(self.row_action(
+                        format!("dcopy-{tab_id}-{i}"),
+                        "\u{f0c5}",
+                        "ui.copy",
+                        t.muted(),
+                        cx.listener({
+                            let text =
+                                serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into());
+                            move |this, _, _, cx| {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                                this.toast(this.tr("toast.copied").to_string(), false);
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                    // REMOVING ONE, where the engine says a row can be
+                    // written at all. It goes through the same door as the
+                    // menu's: the statement is proposed and shown, and
+                    // nothing is removed until it is confirmed.
+                    .children(can_write.then(|| {
+                        self.row_action(
+                            format!("ddel-{tab_id}-{i}"),
+                            "\u{f1f8}",
+                            "menu.delete_row",
+                            t.error(),
+                            cx.listener(move |this, _, _, cx| {
+                                this.propose_write(tab_id, i, Vec::new(), true, cx);
+                                cx.notify();
+                            }),
+                        )
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(tb) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
                             if !tb.expanded.remove(&i) {
@@ -13892,6 +14355,126 @@ let mut ask = div()
                                     this.leave_doc_edit(tab_id, cx);
                                 }),
                             ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// THE NEW ROW, as a form of the object's own columns.
+    ///
+    /// In the same place as the cell card and the document card — under
+    /// whichever view is showing — because adding a row is not something any
+    /// one view owns, and because the thing it is about is the object rather
+    /// than a row of it.
+    ///
+    /// Why a form and not an INSERT in the editor: everything that makes a row
+    /// edit safe is on this path and none of it is on that one. The engine
+    /// builds the statement in the dialect, binds every value, shows it before
+    /// it runs it, asks, and files it in the audit log. Typing the INSERT by
+    /// hand gets none of that, and a value with a quote in it gets a syntax
+    /// error instead of a stored value.
+    fn insert_card(&self, tab: &Tab, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !tab.inserting {
+            return None;
+        }
+        let (t, ms) = (self.t(), self.scale);
+        let tab_id = tab.id;
+        let what = tab.object.as_ref().map(|(n, _)| n.clone()).unwrap_or_default();
+        // EIGHT BOXES' WORTH, and the rest scrolls. A table of forty columns
+        // would otherwise take the whole window and push the result it is
+        // about off the bottom of it.
+        let shown = tab.meta_columns.len().min(8) as f32;
+        let box_h = (ms.control_h() + f32::from(ms.line_h())) * shown;
+        let mut fields = crate::widgets::scroll(SharedString::from(format!("newrow-{tab_id}")))
+            .outer(|d| {
+                d.w_full()
+                    .h(px(box_h))
+                    .flex_none()
+                    // AND the basis: the helper sets `flex_1`, which sets a
+                    // flex-basis of zero, and a height with no basis behind it
+                    // comes out as nothing. See the drawer.
+                    .flex_basis(px(box_h))
+            })
+            .rows(|d| d.gap_1().px_1());
+        for col in &tab.meta_columns {
+            let Some(input) = self.inputs.get(&(tab_id, format!("new-{}", col.name))) else {
+                continue;
+            };
+            fields = fields.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(ms.label_w()))
+                            .flex_none()
+                            .child(self.small(
+                                // The key columns marked with the SAME key the
+                                // tree marks them with: they are the ones a
+                                // server will refuse the row over, and also the
+                                // ones it may fill in itself — which is why
+                                // they are marked rather than required.
+                                if col.primary {
+                                    format!(
+                                        "{} {}",
+                                        col.name,
+                                        crate::workspace::field_glyph("", true)
+                                    )
+                                } else {
+                                    col.name.clone()
+                                },
+                                if col.primary { t.accent() } else { t.fg() },
+                            )),
+                    )
+                    // `min_w_0`, or a box holding a long value refuses to
+                    // shrink and the row runs off the card.
+                    .child(div().flex_1().min_w_0().child(self.field(ms.small(), input.clone()))),
+            );
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .w_full()
+                .flex_none()
+                .gap_1()
+                .px_3()
+                .py_2()
+                .bg(t.panel())
+                .border_t_1()
+                .border_color(t.accent())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(self.small(
+                            format!("{} \u{2014} {what}", self.tr("result.new_row")),
+                            t.title(),
+                        ))
+                        .child(div().flex_1())
+                        .child(self.small(self.tr("insert.blank_default"), t.muted())),
+                )
+                .child(fields)
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            btn(t, ms, "new-row-save", self.tr("ui.save"), Btn::Primary).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.propose_insert(tab_id, cx);
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            btn(t, ms, "new-row-cancel", self.tr("ui.cancel"), Btn::Quiet)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.leave_insert(tab_id, cx);
+                                })),
                         ),
                 )
                 .into_any_element(),
@@ -14223,42 +14806,55 @@ let mut ask = div()
             // documents each carrying three controls is six hundred links
             // down the view, and the eye reads the column of them before it
             // reads any of the data.
-            let mut links = div().flex().items_center().gap_2();
-            links = links.child(
-                btn(t, ms, format!("jcopy-{tab_id}-{i}"), self.tr("ui.copy"), Btn::Link).occlude()
-                .on_click(
-                    cx.listener({
-                        let text = text.clone();
-                        move |this, _, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
-                            this.toast(this.tr("toast.copied").to_string(), false);
-                            cx.notify();
-                        }
-                    }),
-                ),
-            );
+            // GLYPHS, with their sentences on hover — the same four as the
+            // tree's, because they are the same four things done to the same
+            // record, and a view that spells them out while the other draws
+            // them is two vocabularies for one set of actions.
+            let mut links = div().flex().items_center().gap_1();
+            links = links.child(self.row_action(
+                format!("jcopy-{tab_id}-{i}"),
+                "\u{f0c5}",
+                "ui.copy",
+                t.muted(),
+                cx.listener({
+                    let text = text.clone();
+                    move |this, _, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                        this.toast(this.tr("toast.copied").to_string(), false);
+                        cx.notify();
+                    }
+                }),
+            ));
             if can_edit && !editing {
                 links = links
-                    .child(
-                        btn(t, ms, format!("jedit-{tab_id}-{i}"), self.tr("ui.edit"), Btn::Link)
-                            .occlude()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.begin_doc_edit(tab_id, i, false, cx);
-                            })),
-                    )
-                    .child(
-                        btn(
-                            t,
-                            ms,
-                            format!("jedit-all-{tab_id}-{i}"),
-                            self.tr("ui.edit_row"),
-                            Btn::Link,
-                        )
-                        .occlude()
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    .child(self.row_action(
+                        format!("jedit-{tab_id}-{i}"),
+                        "\u{f044}",
+                        "ui.edit",
+                        t.muted(),
+                        cx.listener(move |this, _, _, cx| {
+                            this.begin_doc_edit(tab_id, i, false, cx);
+                        }),
+                    ))
+                    .child(self.row_action(
+                        format!("jedit-all-{tab_id}-{i}"),
+                        "\u{f0ae}",
+                        "ui.edit_row",
+                        t.muted(),
+                        cx.listener(move |this, _, _, cx| {
                             this.begin_doc_edit(tab_id, i, true, cx);
-                        })),
-                    );
+                        }),
+                    ))
+                    .child(self.row_action(
+                        format!("jdel-{tab_id}-{i}"),
+                        "\u{f1f8}",
+                        "menu.delete_row",
+                        t.error(),
+                        cx.listener(move |this, _, _, cx| {
+                            this.propose_write(tab_id, i, Vec::new(), true, cx);
+                            cx.notify();
+                        }),
+                    ));
             }
             // FOLDED UNTIL SOMEBODY OPENS IT.
             //
@@ -14473,13 +15069,21 @@ let mut ask = div()
         // The page itself, at a FIXED height. A drawer that grows with its
         // content takes the result's room without being asked, and the result
         // is what the window is for.
+        let drawer_h = f32::from(ms.line_h()) * 7.0;
         let mut body = crate::widgets::scroll("drawer-body").outer(|d| {
             d.w_full()
                 // A FIXED height, not a share of what is left: the drawer is
                 // seven lines whatever is in it, and a drawer that grew with
                 // its content would push the grid off the screen.
-                .h(px(f32::from(ms.line_h()) * 7.0))
+                .h(px(drawer_h))
                 .flex_none()
+                // AND the basis, or the height is ignored. The helper sets
+                // `flex_1`, which sets a flex-basis of ZERO — and a definite
+                // basis is what a flex item's main size comes from, so in
+                // this column the drawer came out nought pixels tall with its
+                // tabs above an empty strip. `flex_none` only turns off
+                // growing and shrinking; it does not put the basis back.
+                .flex_basis(px(drawer_h))
                 .bg(t.panel())
                 .px_3()
                 .py_1()
@@ -14889,28 +15493,114 @@ impl Workspace {
                         .flex_none()
                         .child(self.small(ask.label.clone(), t.muted())),
                 );
-            row = match ask.kind {
+            row = match &ask.kind {
                 // A TICK, not a box: a flag has two states and typing one of
                 // them out is a way to get it wrong.
-                lode_proto::AskKind::Flag => {
+                lode_proto::AskKind::Flag { .. } => {
                     let on = form.flags.get(i).copied().unwrap_or(false);
-                    row.child(
-                        div()
-                            .id(SharedString::from(format!("ddl-flag-{i}")))
-                            .px_1()
-                            .cursor_pointer()
-                            .text_size(ms.small())
-                            .text_color(if on { t.accent() } else { t.muted() })
-                            .child(if on { "\u{f14a}" } else { "\u{f0c8}" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(f) = this.ddl.as_mut() {
-                                    if let Some(v) = f.flags.get_mut(i) {
-                                        *v = !*v;
-                                    }
+                    row.child(self.tick_el(format!("ddl-flag-{i}"), on, cx.listener(move |this, _, _, cx| {
+                        if let Some(f) = this.ddl.as_mut() {
+                            if let Some(v) = f.flags.get_mut(i) {
+                                *v = !*v;
+                            }
+                        }
+                        cx.notify();
+                    })))
+                }
+                // A REPEATING GROUP: a line per row, and a way to add one.
+                //
+                // Each cell is whatever the ROW asked for — a box, a tick —
+                // so a dialect whose column declaration grows a field gets
+                // it drawn here without this knowing what it is.
+                lode_proto::AskKind::Rows { row: shape } => {
+                    let count = form.rows.get(&i).map(|r| r.len()).unwrap_or(0);
+                    let mut group = div().flex().flex_col().flex_1().min_w_0().gap_1();
+                    for r in 0..count {
+                        let mut line = div().flex().items_center().gap_1();
+                        for (fi, f) in shape.asks.iter().enumerate() {
+                            line = match &f.kind {
+                                lode_proto::AskKind::Flag { .. } => {
+                                    let on = form
+                                        .rows
+                                        .get(&i)
+                                        .and_then(|rs| rs.get(r))
+                                        .and_then(|fs| fs.get(fi))
+                                        .copied()
+                                        .unwrap_or(false);
+                                    line.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .flex_none()
+                                            .child(self.tick_el(
+                                                format!("ddl-row-{i}-{r}-{fi}"),
+                                                on,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if let Some(v) = this
+                                                        .ddl
+                                                        .as_mut()
+                                                        .and_then(|f| f.rows.get_mut(&i))
+                                                        .and_then(|rs| rs.get_mut(r))
+                                                        .and_then(|fs| fs.get_mut(fi))
+                                                    {
+                                                        *v = !*v;
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(self.small(f.label.clone(), t.muted())),
+                                    )
+                                }
+                                _ => {
+                                    let Some(input) = self.inputs.get(&(0, format!("ddl-{i}-{r}-{}", f.key)))
+                                    else {
+                                        continue;
+                                    };
+                                    line.child(div().flex_1().min_w_0().child(self.field(ms.small(), input.clone())))
+                                }
+                            };
+                        }
+                        // The last row cannot be taken away: a table with no
+                        // columns is not a table.
+                        if count > 1 {
+                            line = line.child(
+                                div()
+                                    .id(SharedString::from(format!("ddl-row-drop-{i}-{r}")))
+                                    .flex_none()
+                                    .cursor_pointer()
+                                    .child(self.action_tight("\u{f068}", t.muted()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(rs) = this.ddl.as_mut().and_then(|f| f.rows.get_mut(&i)) {
+                                            if rs.len() > 1 {
+                                                rs.remove(r);
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
+                            );
+                        }
+                        group = group.child(line);
+                    }
+                    let shape = shape.clone();
+                    group = group.child(
+                        btn(t, ms, format!("ddl-row-add-{i}"), self.tr("ddl.add_row"), Btn::Link).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                let next = this
+                                    .ddl
+                                    .as_ref()
+                                    .and_then(|f| f.rows.get(&i))
+                                    .map(|r| r.len())
+                                    .unwrap_or(0);
+                                this.ddl_row_inputs(i, next, &shape, cx);
+                                if let Some(rs) = this.ddl.as_mut().and_then(|f| f.rows.get_mut(&i)) {
+                                    rs.push(vec![false; shape.asks.len()]);
                                 }
                                 cx.notify();
-                            })),
-                    )
+                            }),
+                        ),
+                    );
+                    row.items_start().child(group)
                 }
                 _ => {
                     let Some(input) = self.inputs.get(&(0, format!("ddl-{i}"))) else {
@@ -15304,6 +15994,7 @@ impl Workspace {
                 }
             }
             Act::DeleteRow { tab, row } => self.propose_write(tab, row, Vec::new(), true, cx),
+            Act::NewRow { tab } => self.begin_insert(tab, cx),
             Act::CloseTab(id) => self.close_tab(id),
             Act::CloseOtherTabs(id) => {
                 let others: Vec<u64> =

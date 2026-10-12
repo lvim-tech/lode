@@ -147,4 +147,47 @@ mod tests {
         assert!(reg.get("postgres").is_ok());
         assert!(reg.get("does-not-exist").is_err());
     }
+
+    /// A SQL engine can always be asked how many rows an object holds, so every
+    /// one of them declares the words for it — and the words are checked to be
+    /// that engine's, not a shared guess: a template without the object in it
+    /// counts the wrong thing.
+    ///
+    /// An engine that CANNOT be asked cheaply declares an empty template, which
+    /// is an answer rather than an omission. The pair is the test: nobody is left
+    /// with a count a client would have to invent, and nobody is given one that
+    /// means a full scan.
+    #[test]
+    fn every_dialect_either_says_how_to_count_or_says_it_cannot() {
+        // The engines with no cheap total: a key is not a table, a listing is
+        // paged by the service, a log stream is still being written to, and a
+        // time series is counted within a window.
+        const NO_COUNT: [&str; 5] = ["redis", "s3", "cloudwatch", "influxdb", "dynamodb"];
+        for m in Registry::new().metas() {
+            if NO_COUNT.contains(&m.kind) {
+                assert_eq!(m.count, "", "{} declares a count it cannot deliver cheaply", m.kind);
+                continue;
+            }
+            assert!(!m.count.is_empty(), "{} declares no way to count an object", m.kind);
+            assert!(
+                m.count.contains("{qualified}") || m.count.contains("{name}"),
+                "{}'s count does not name the object it counts: {}",
+                m.kind,
+                m.count
+            );
+        }
+    }
+
+    /// CQL has no column alias in a `COUNT`, and that is exactly the kind of word
+    /// a client must not be left to work out: the two dialects that share the
+    /// browse template do not share this one.
+    #[test]
+    fn cql_counts_without_an_alias_and_sql_counts_with_one() {
+        let reg = Registry::new();
+        for kind in ["cassandra", "scylla"] {
+            let m = reg.get(kind).unwrap().meta();
+            assert!(!m.count.contains(" AS "), "{kind} must not alias its count: {}", m.count);
+        }
+        assert!(reg.get("postgres").unwrap().meta().count.contains(" AS n"));
+    }
 }

@@ -69,6 +69,7 @@ const META: DriverMeta = DriverMeta {
     hint: "SELECT TOP 100 * FROM table",
     browse: "SELECT TOP {limit} {columns} FROM {qualified} {clauses};",
     browse_by_kind: &[],
+    count: "SELECT COUNT(*) AS n FROM {qualified};",
     query_form: &[],
     query_template: "",
     browse_form: crate::spec::SQL_BROWSE_FORM,
@@ -92,18 +93,21 @@ const MSSQL_DDL_OPS: &[crate::spec::DdlOp] = &[
         label: "Add a column\u{2026}",
         template: "ALTER TABLE {qualified} ADD {column} {type};",
         asks: crate::spec::ASK_NEW_COLUMN,
+        scope: crate::spec::DdlScope::Column,
     },
     crate::spec::DdlOp {
         op: "rename_column",
         label: "Rename this column\u{2026}",
         template: "EXEC sp_rename '{table}.{column}', '{to}', 'COLUMN';",
         asks: crate::spec::ASK_RENAME,
+        scope: crate::spec::DdlScope::Column,
     },
     crate::spec::DdlOp {
         op: "drop_column",
         label: "Drop this column",
         template: "ALTER TABLE {qualified} DROP COLUMN {column};",
         asks: crate::spec::ASK_COLUMN,
+        scope: crate::spec::DdlScope::Column,
     },
     // SQL Server's own spelling: no `TYPE` word, and the type goes where the
     // whole definition would.
@@ -112,12 +116,14 @@ const MSSQL_DDL_OPS: &[crate::spec::DdlOp] = &[
         label: "Change this column\u{2019}s type\u{2026}",
         template: "ALTER TABLE {qualified} ALTER COLUMN {column} {type};",
         asks: crate::spec::ASK_RETYPE,
+        scope: crate::spec::DdlScope::Column,
     },
     crate::spec::DdlOp {
         op: "create_index",
         label: "Index these columns\u{2026}",
         template: "CREATE {unique} INDEX {index} ON {qualified} ({columns});",
         asks: crate::spec::ASK_UNIQUE_INDEX,
+        scope: crate::spec::DdlScope::Column,
     },
     crate::spec::DdlOp {
         op: "drop_index",
@@ -126,7 +132,11 @@ const MSSQL_DDL_OPS: &[crate::spec::DdlOp] = &[
         label: "Drop this index",
         template: "DROP INDEX {index} ON {qualified};",
         asks: crate::spec::ASK_DROP_INDEX,
+        scope: crate::spec::DdlScope::Index,
     },
+    // The one opened on a SCHEMA rather than on a table that exists.
+    crate::spec::SQL_DDL_COMMON[5],
+    crate::spec::SQL_DDL_COMMON[6],
 ];
 
 /// The SQL Server driver.
@@ -511,11 +521,12 @@ impl Connection for MssqlConnection {
     }
 
     async fn plan_row(&mut self, plan: &RowPlan) -> anyhow::Result<String> {
-        Ok(super::rowsql::row_statement(plan, super::rowsql::MSSQL).0)
+        Ok(super::rowsql::row_statement(plan, super::rowsql::MSSQL)?.0)
     }
 
     async fn write_row(&mut self, plan: &RowPlan) -> anyhow::Result<RowOutcome> {
-        let (statement, binds) = super::rowsql::row_statement(plan, super::rowsql::MSSQL);
+        let mode = plan.mode()?;
+        let (statement, binds) = super::rowsql::row_statement(plan, super::rowsql::MSSQL)?;
         let owned: Vec<MsParam> = binds.iter().map(|v| MsParam(super::rowsql::bind_of(v))).collect();
         let params: Vec<&dyn tiberius::ToSql> = owned.iter().map(|p| p as &dyn tiberius::ToSql).collect();
         // A TRANSACTION, not because two statements run, but because one can
@@ -539,7 +550,7 @@ impl Connection for MssqlConnection {
         };
         if affected != 1 {
             self.rollback().await;
-            anyhow::bail!("that key matched {affected} row(s), not one \u{2014} nothing was written");
+            return Err(super::rowsql::wrong_count(mode, affected));
         }
         self.client
             .simple_query("COMMIT")

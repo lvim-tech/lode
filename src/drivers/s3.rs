@@ -105,6 +105,9 @@ const META: DriverMeta = DriverMeta {
     hint: "ls",
     browse: "ls {name}",
     browse_by_kind: &[("bucket", "ls {name}")],
+    // A listing is paged by the service, so counting it means walking every
+    // page of it. That is a bill, not a counter.
+    count: "",
     query_form: &[],
     query_template: "",
     browse_form: &[],

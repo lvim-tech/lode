@@ -124,14 +124,41 @@ const MONGO_DDL_OPS: &[crate::spec::DdlOp] = &[
             "[{\"key\": {{columns}}, \"name\": \"{index}\", \"unique\": {unique}}]}"
         ),
         asks: MONGO_ASK_INDEX,
+        scope: crate::spec::DdlScope::Column,
     },
     crate::spec::DdlOp {
         op: "drop_index",
         label: "Drop this index",
         template: "{\"dropIndexes\": \"{table}\", \"index\": \"{index}\"}",
         asks: crate::spec::ASK_DROP_INDEX,
+        scope: crate::spec::DdlScope::Index,
+    },
+    // Dropping one is a command too, and the name is the collection that
+    // was clicked — so it asks nothing.
+    crate::spec::DdlOp {
+        op: "drop_collection",
+        label: "Drop this collection",
+        template: "{\"drop\": \"{table}\"}",
+        asks: &[],
+        scope: crate::spec::DdlScope::Object,
+    },
+    // A collection has no columns to declare: it is made by name, and the
+    // first document decides what is in it.
+    crate::spec::DdlOp {
+        op: "create_collection",
+        label: "New collection\u{2026}",
+        template: "{\"create\": \"{name}\"}",
+        asks: MONGO_ASK_NEW,
+        scope: crate::spec::DdlScope::New,
     },
 ];
+
+const MONGO_ASK_NEW: &[crate::spec::DdlAsk] = &[crate::spec::DdlAsk {
+    key: "name",
+    label: "Name",
+    kind: crate::spec::AskKind::Text,
+    suggest: "",
+}];
 
 /// The same holes as SQL's, with one difference the client needs told: the
 /// key is a DOCUMENT, so the columns come as `"a": 1, "b": 1` rather than as
@@ -152,7 +179,7 @@ const MONGO_ASK_INDEX: &[crate::spec::DdlAsk] = &[
     crate::spec::DdlAsk {
         key: "unique",
         label: "Unique",
-        kind: crate::spec::AskKind::Flag,
+        kind: crate::spec::AskKind::Flag { on: "true", off: "false" },
         suggest: "",
     },
 ];
@@ -188,6 +215,8 @@ const MONGO_META: DriverMeta = DriverMeta {
     hint: "{\"find\": \"collection\", \"limit\": 50}",
     browse: "{\"find\": \"{name}\", \"limit\": {limit}}",
     browse_by_kind: &[],
+    // A COMMAND, not a statement — it answers `{ n, ok }`.
+    count: "{\"count\": \"{name}\"}",
     query_form: QUERY_FORM,
     query_template: "{\"find\": \"{name}\"{fragments}}",
     browse_form: &[],
@@ -282,6 +311,25 @@ impl Driver for MongoDriver {
             return Some("update with an empty filter rewrites EVERY document".into());
         }
         None
+    }
+
+    /// A COMMAND DOCUMENT, not SQL: what it changes is the command's name.
+    ///
+    /// `{"find": …}` reads and `{"create": …}` makes a collection, and the
+    /// SQL default — which reads a leading verb — would have called both of
+    /// them reads, so a collection made from the client would not appear
+    /// until somebody pressed refresh.
+    fn changes_schema(&self, statement: &str) -> bool {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(statement) else {
+            return false;
+        };
+        let Some(obj) = v.as_object() else { return false };
+        obj.keys().any(|k| {
+            matches!(
+                k.as_str(),
+                "create" | "drop" | "dropDatabase" | "renameCollection" | "createIndexes" | "dropIndexes"
+            )
+        })
     }
 
     async fn connect(&self, spec: &ConnSpec, net: NetContext) -> anyhow::Result<Box<dyn Connection>> {
@@ -446,11 +494,22 @@ fn filter_document(plan: &RowPlan) -> anyhow::Result<Document> {
 }
 
 fn set_document(plan: &RowPlan) -> anyhow::Result<Document> {
-    let mut set = Document::new();
+    Ok(mongodb::bson::doc! { "$set": new_document(plan)? })
+}
+
+/// The document an insert adds: the fields as they were sent, and NOTHING
+/// else.
+///
+/// No `_id` is invented here. Left out, the server makes one — which is what
+/// mongo does for every other insert — and a client that DID send one gets it
+/// used, because naming the key of the document you are adding is allowed and
+/// occasionally the point.
+fn new_document(plan: &RowPlan) -> anyhow::Result<Document> {
+    let mut d = Document::new();
     for (k, v) in &plan.set {
-        set.insert(k.clone(), json_to_bson(v)?);
+        d.insert(k.clone(), json_to_bson(v)?);
     }
-    Ok(mongodb::bson::doc! { "$set": set })
+    Ok(d)
 }
 
 fn row_documents(plan: &RowPlan) -> anyhow::Result<(String, String)> {
@@ -810,6 +869,12 @@ impl Connection for MongoConnection {
     }
 
     async fn plan_row(&mut self, plan: &RowPlan) -> anyhow::Result<String> {
+        if plan.mode()? == crate::spec::RowMode::Insert {
+            let d = mongodb::bson::to_bson(&new_document(plan)?)
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            return Ok(format!("db.{}.insertOne({})", plan.obj.name, d));
+        }
         let (filter, update) = row_documents(plan)?;
         Ok(if plan.delete {
             format!("db.{}.deleteOne({})", plan.obj.name, filter)
@@ -819,11 +884,22 @@ impl Connection for MongoConnection {
     }
 
     async fn write_row(&mut self, plan: &RowPlan) -> anyhow::Result<RowOutcome> {
+        let mode = plan.mode()?;
         let statement = self.plan_row(plan).await?;
         let coll = self
             .client
             .database(&self.db)
             .collection::<Document>(&plan.obj.name);
+        // ADDING ONE. `insertOne` writes exactly one document or fails, so
+        // there is no count to check afterwards and nothing to roll back:
+        // the thing the other two paths guard against — a write that turned
+        // out to be about more than one document — is not a shape this has.
+        if mode == crate::spec::RowMode::Insert {
+            coll.insert_one(new_document(plan)?)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            return Ok(RowOutcome { statement, affected: 1 });
+        }
         let filter = filter_document(plan)?;
 
         // No transaction, and none is needed: `updateOne` and `deleteOne` touch

@@ -12,7 +12,7 @@
 // their placeholders appear — the SET values first, then the key's — and a
 // driver turns them into whatever its library binds.
 
-use crate::spec::{ObjRef, RowPlan, Value};
+use crate::spec::{ObjRef, RowMode, RowPlan, Value};
 
 /// How one dialect spells the two things that differ.
 #[derive(Clone, Copy)]
@@ -130,27 +130,71 @@ pub fn qualify(obj: &ObjRef, quote: fn(&str) -> String) -> String {
 }
 
 /// The statement for a row write, and the values to bind to it.
-pub fn row_statement(plan: &RowPlan, s: Spelling) -> (String, Vec<Value>) {
+pub fn row_statement(plan: &RowPlan, s: Spelling) -> anyhow::Result<(String, Vec<Value>)> {
     let table = qualify(&plan.obj, s.quote);
     let mut binds: Vec<Value> = Vec::new();
-    let stmt = if plan.delete {
-        format!("DELETE FROM {table} WHERE {}", where_of(&plan.key, s, &mut binds))
-    } else {
-        let sets: Vec<String> = plan
-            .set
-            .iter()
-            .map(|(c, v)| {
-                binds.push(crate::spec::value_from_json(v));
-                format!("{} = {}", (s.quote)(c), (s.param)(binds.len()))
-            })
-            .collect();
-        format!(
-            "UPDATE {table} SET {} WHERE {}",
-            sets.join(", "),
-            where_of(&plan.key, s, &mut binds)
-        )
+    let stmt = match plan.mode()? {
+        RowMode::Delete => {
+            format!("DELETE FROM {table} WHERE {}", where_of(&plan.key, s, &mut binds))
+        }
+        // A COLUMN LIST, always — never `INSERT INTO t VALUES (…)`.
+        //
+        // The positional form means "every column of the table, in the order
+        // the table happens to have them", so a column left blank to take its
+        // default would silently shift every value after it into the wrong
+        // column. Named columns are also what lets a row be inserted with
+        // three of its ten columns filled in.
+        RowMode::Insert => {
+            let cols: Vec<String> = plan.set.iter().map(|(c, _)| (s.quote)(c)).collect();
+            let vals: Vec<String> = plan
+                .set
+                .iter()
+                .map(|(_, v)| {
+                    binds.push(crate::spec::value_from_json(v));
+                    (s.param)(binds.len())
+                })
+                .collect();
+            format!(
+                "INSERT INTO {table} ({}) VALUES ({})",
+                cols.join(", "),
+                vals.join(", ")
+            )
+        }
+        RowMode::Update => {
+            let sets: Vec<String> = plan
+                .set
+                .iter()
+                .map(|(c, v)| {
+                    binds.push(crate::spec::value_from_json(v));
+                    format!("{} = {}", (s.quote)(c), (s.param)(binds.len()))
+                })
+                .collect();
+            format!(
+                "UPDATE {table} SET {} WHERE {}",
+                sets.join(", "),
+                where_of(&plan.key, s, &mut binds)
+            )
+        }
     };
-    (stmt, binds)
+    Ok((stmt, binds))
+}
+
+/// What to say when a write turned out to touch the wrong number of rows.
+///
+/// One sentence for every driver that rolls such a write back, because the
+/// thing being reported is the same thing: the statement was not about the one
+/// row it was supposed to be about. An INSERT gets its own words — it matched
+/// no key, so saying "that key matched 0 rows" of it would name a cause that
+/// does not exist.
+pub fn wrong_count(mode: RowMode, n: u64) -> anyhow::Error {
+    match mode {
+        RowMode::Insert => anyhow::anyhow!(
+            "that insert added {n} row(s), not one \u{2014} nothing was written"
+        ),
+        _ => anyhow::anyhow!(
+            "that key matched {n} row(s), not one \u{2014} nothing was written"
+        ),
+    }
 }
 
 /// The WHERE for an identifying key.
@@ -188,16 +232,23 @@ mod tests {
         .expect("a plan")
     }
 
+    /// `row_statement` for a plan this module built itself: the only error it
+    /// can answer with is "insert and delete at once", which these never ask
+    /// for.
+    fn said(plan: &RowPlan, s: Spelling) -> (String, Vec<Value>) {
+        row_statement(plan, s).expect("a coherent plan")
+    }
+
     #[test]
     fn each_dialect_writes_its_own_spelling() {
-        let (pg, _) = row_statement(&plan(false), POSTGRES);
+        let (pg, _) = said(&plan(false), POSTGRES);
         assert_eq!(
             pg,
             "UPDATE \"shop\".\"orders\" SET \"note\" = $1, \"total\" = $2 WHERE \"id\" = $3"
         );
-        let (my, _) = row_statement(&plan(false), MYSQL);
+        let (my, _) = said(&plan(false), MYSQL);
         assert_eq!(my, "UPDATE `shop`.`orders` SET `note` = ?, `total` = ? WHERE `id` = ?");
-        let (ms, _) = row_statement(&plan(false), MSSQL);
+        let (ms, _) = said(&plan(false), MSSQL);
         assert_eq!(
             ms,
             "UPDATE [shop].[orders] SET [note] = @P1, [total] = @P2 WHERE [id] = @P3"
@@ -206,7 +257,7 @@ mod tests {
 
     #[test]
     fn the_binds_are_in_the_order_the_placeholders_are() {
-        let (_, binds) = row_statement(&plan(false), POSTGRES);
+        let (_, binds) = said(&plan(false), POSTGRES);
         assert_eq!(binds.len(), 3);
         assert!(matches!(&binds[0], Value::Text(s) if s == "paid"));
         assert!(matches!(binds[1], Value::Float(f) if (f - 12.5).abs() < f64::EPSILON));
@@ -215,7 +266,7 @@ mod tests {
 
     #[test]
     fn a_delete_is_the_key_alone() {
-        let (stmt, binds) = row_statement(&plan(true), ANSI);
+        let (stmt, binds) = said(&plan(true), ANSI);
         assert_eq!(stmt, "DELETE FROM \"shop\".\"orders\" WHERE \"id\" = ?");
         assert_eq!(binds.len(), 1);
     }
@@ -228,9 +279,63 @@ mod tests {
             "set": [["c", "x"]],
         }))
         .expect("a plan");
-        let (stmt, binds) = row_statement(&p, POSTGRES);
+        let (stmt, binds) = said(&p, POSTGRES);
         assert_eq!(stmt, "UPDATE \"t\" SET \"c\" = $1 WHERE \"a\" IS NULL AND \"b\" = $2");
         assert_eq!(binds.len(), 2, "the NULL is in the statement, not in the binds");
+    }
+
+    #[test]
+    fn an_insert_names_its_columns_and_binds_its_values() {
+        let p: RowPlan = serde_json::from_value(json!({
+            "obj": { "name": "orders", "schema": "shop" },
+            "set": [["note", "paid"], ["total", 12.5]],
+            "insert": true,
+        }))
+        .expect("a plan");
+        let (pg, binds) = said(&p, POSTGRES);
+        assert_eq!(
+            pg,
+            "INSERT INTO \"shop\".\"orders\" (\"note\", \"total\") VALUES ($1, $2)"
+        );
+        assert_eq!(binds.len(), 2, "one bind per column, in order");
+        assert!(matches!(&binds[0], Value::Text(s) if s == "paid"));
+        let (my, _) = said(&p, MYSQL);
+        assert_eq!(my, "INSERT INTO `shop`.`orders` (`note`, `total`) VALUES (?, ?)");
+        let (ms, _) = said(&p, MSSQL);
+        assert_eq!(
+            ms,
+            "INSERT INTO [shop].[orders] ([note], [total]) VALUES (@P1, @P2)"
+        );
+    }
+
+    /// A NULL in an inserted row is a value like any other, so it is BOUND —
+    /// unlike a null in a key, which is a comparison and goes in the statement.
+    #[test]
+    fn a_null_in_an_inserted_row_is_bound() {
+        let p: RowPlan = serde_json::from_value(json!({
+            "obj": { "name": "t", "schema": null },
+            "set": [["a", null], ["b", 1]],
+            "insert": true,
+        }))
+        .expect("a plan");
+        let (stmt, binds) = said(&p, POSTGRES);
+        assert_eq!(stmt, "INSERT INTO \"t\" (\"a\", \"b\") VALUES ($1, $2)");
+        assert_eq!(binds.len(), 2);
+        assert!(matches!(binds[0], Value::Null));
+    }
+
+    #[test]
+    fn a_plan_cannot_ask_to_add_and_remove_at_once() {
+        let p: RowPlan = serde_json::from_value(json!({
+            "obj": { "name": "t", "schema": null },
+            "key": [["id", 1]],
+            "set": [["a", "x"]],
+            "insert": true,
+            "delete": true,
+        }))
+        .expect("a plan that deserializes");
+        let said = row_statement(&p, POSTGRES).expect_err("refused");
+        assert!(said.to_string().contains("not two of those"), "{said}");
     }
 
     #[test]
@@ -241,8 +346,8 @@ mod tests {
             "set": [["br]acket", "x"]],
         }))
         .expect("a plan");
-        assert!(row_statement(&p, POSTGRES).0.contains("\"ta\"\"ble\""));
-        assert!(row_statement(&p, MYSQL).0.contains("`we``ird`"));
-        assert!(row_statement(&p, MSSQL).0.contains("[br]]acket]"));
+        assert!(said(&p, POSTGRES).0.contains("\"ta\"\"ble\""));
+        assert!(said(&p, MYSQL).0.contains("`we``ird`"));
+        assert!(said(&p, MSSQL).0.contains("[br]]acket]"));
     }
 }

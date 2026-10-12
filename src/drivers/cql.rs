@@ -96,8 +96,13 @@ const CQL_DDL_OPS: &[crate::spec::DdlOp] = &[
         label: "Index this column\u{2026}",
         template: "CREATE INDEX {index} ON {qualified} ({columns});",
         asks: crate::spec::ASK_INDEX,
+        scope: crate::spec::DdlScope::Column,
     },
     crate::spec::SQL_DDL_COMMON[4],
+    // CQL demands a PRIMARY KEY on every table, and the column row's own
+    // flag writes it inline — which is the one place CQL accepts it.
+    crate::spec::SQL_DDL_COMMON[5],
+    crate::spec::SQL_DDL_COMMON[6],
 ];
 
 const CASSANDRA_META: DriverMeta = DriverMeta {
@@ -110,6 +115,9 @@ const CASSANDRA_META: DriverMeta = DriverMeta {
     hint: "SELECT * FROM table LIMIT 100",
     browse: "SELECT {columns} FROM {qualified} {clauses} LIMIT {limit};",
     browse_by_kind: &[],
+    // No column alias here: CQL's COUNT takes none, and the reader takes the
+    // first number in the row anyway.
+    count: "SELECT COUNT(*) FROM {qualified};",
     query_form: &[],
     query_template: "",
     browse_form: crate::spec::SQL_BROWSE_FORM,
@@ -130,6 +138,9 @@ const SCYLLA_META: DriverMeta = DriverMeta {
     hint: "SELECT * FROM table LIMIT 100",
     browse: "SELECT {columns} FROM {qualified} {clauses} LIMIT {limit};",
     browse_by_kind: &[],
+    // No column alias here: CQL's COUNT takes none, and the reader takes the
+    // first number in the row anyway.
+    count: "SELECT COUNT(*) FROM {qualified};",
     query_form: &[],
     query_template: "",
     browse_form: crate::spec::SQL_BROWSE_FORM,
@@ -226,9 +237,17 @@ fn cell(v: &CqlValue) -> Value {
 /// `IF EXISTS` is appended to the shared UPDATE/DELETE: in CQL an UPDATE of a
 /// row that is not there CREATES it, so the condition is what makes an edit an
 /// edit rather than an insert nobody asked for.
-fn row_statement(plan: &RowPlan) -> String {
-    let (stmt, _) = super::rowsql::row_statement(plan, super::rowsql::ANSI);
-    format!("{stmt} IF EXISTS")
+///
+/// An INSERT takes the mirror image, `IF NOT EXISTS`, for the mirror reason:
+/// in CQL an INSERT over a row that IS there overwrites it, so without the
+/// condition "add a row" would quietly be "replace whatever is at that key" —
+/// and the row it replaced would be gone with nothing to say it had been.
+fn row_statement(plan: &RowPlan) -> anyhow::Result<String> {
+    let (stmt, _) = super::rowsql::row_statement(plan, super::rowsql::ANSI)?;
+    Ok(match plan.mode()? {
+        crate::spec::RowMode::Insert => format!("{stmt} IF NOT EXISTS"),
+        _ => format!("{stmt} IF EXISTS"),
+    })
 }
 
 /// One value, bound as the type the SERVER said the parameter is.
@@ -472,13 +491,14 @@ impl Connection for CqlConnection {
     }
 
     async fn plan_row(&mut self, plan: &RowPlan) -> anyhow::Result<String> {
-        Ok(row_statement(plan))
+        row_statement(plan)
     }
 
-    /// Change or remove one row.
+    /// Add, change or remove one row.
     ///
-    /// `IF EXISTS` is the whole of it. Cassandra has no transaction to roll a
-    /// write back with, and its UPDATE is an UPSERT: without that condition,
+    /// `IF EXISTS` — or `IF NOT EXISTS` for an add — is the whole of it.
+    /// Cassandra has no transaction to roll a write back with, and its UPDATE
+    /// is an UPSERT: without that condition,
     /// editing a row that somebody else has just deleted would silently
     /// CREATE it again, which is the one thing a row edit must not do. With
     /// it, the server performs the write as a lightweight transaction and
@@ -486,10 +506,14 @@ impl Connection for CqlConnection {
     /// terms, and the reason this driver can claim the capability at all.
     ///
     /// The key is the full PRIMARY KEY (the engine checks that before this is
-    /// reached), so the write addresses exactly one row by definition.
+    /// reached), so the write addresses exactly one row by definition. An
+    /// INSERT carries the key among its VALUES instead, and Cassandra refuses
+    /// one that is missing part of it — which is the server enforcing its own
+    /// rule, in its own words.
     async fn write_row(&mut self, plan: &RowPlan) -> anyhow::Result<RowOutcome> {
-        let statement = row_statement(plan);
-        let (_, binds) = super::rowsql::row_statement(plan, super::rowsql::ANSI);
+        let mode = plan.mode()?;
+        let statement = row_statement(plan)?;
+        let (_, binds) = super::rowsql::row_statement(plan, super::rowsql::ANSI)?;
         let prepared = self
             .session
             .prepare(statement.as_str())
@@ -534,7 +558,15 @@ impl Connection for CqlConnection {
             Err(_) => true,
         };
         if !applied {
-            anyhow::bail!("that row was not there any more \u{2014} nothing was written");
+            // The condition answered no, and which condition it was is what
+            // there is to say: an edit found no row, an insert found one.
+            match mode {
+                crate::spec::RowMode::Insert => anyhow::bail!(
+                    "a row with that key is already there \u{2014} nothing was written, because \
+                     writing it would have replaced the one that is"
+                ),
+                _ => anyhow::bail!("that row was not there any more \u{2014} nothing was written"),
+            }
         }
         Ok(RowOutcome { statement, affected: 1 })
     }

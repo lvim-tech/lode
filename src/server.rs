@@ -42,7 +42,7 @@ use crate::net::NetContext;
 use crate::registry::Registry;
 use crate::rpc::{self, Request};
 use crate::spec::{
-    AuthSpec, Column, ConnSpec, DriverMeta, ObjRef, ParamType, Policy, RowPlan, Value,
+    AuthSpec, Column, ConnSpec, DriverMeta, ObjRef, ParamType, Policy, RowMode, RowPlan, Value,
 };
 use crate::store::Store;
 
@@ -1287,6 +1287,15 @@ impl Server {
             None
         };
 
+        // Asked BEFORE the statement runs, because the driver is here and the
+        // task below has only the connection. It is a question about the
+        // TEXT, so the answer is the same either side of running it.
+        let schema_changed = self
+            .conn_driver(p.conn_id)
+            .and_then(|k| self.inner.registry.get(&k))
+            .map(|d| d.changes_schema(&p.statement))
+            .unwrap_or(false);
+
         let call_id = self.inner.next_call.fetch_add(1, Ordering::Relaxed);
         let call = Arc::new(AsyncMutex::new(Call::new()));
         self.inner.calls.lock().unwrap().insert(call_id, call.clone());
@@ -1332,7 +1341,18 @@ impl Server {
                     c.stream = Some(stream);
                     c.status = CallStatus::Done;
                     let affected = c.affected;
-                    server.notify_state(call_id, CallStatus::Done, ms, None, affected);
+                    server.notify_state_full(
+                        call_id,
+                        CallStatus::Done,
+                        ms,
+                        None,
+                        affected,
+                        // WHETHER THE TREE IS NOW WRONG. The driver answers;
+                        // a client reads its own tree once and would go on
+                        // showing a table that has just been dropped, or miss
+                        // one that has just been made.
+                        schema_changed,
+                    );
                     drop(c);
                     if let Some(mut r) = pending {
                         r.affected = affected.map(|a| a as i64);
@@ -1360,11 +1380,26 @@ impl Server {
     }
 
     fn notify_state(&self, call_id: u64, status: CallStatus, ms: u64, error: Option<String>, affected: Option<u64>) {
+        self.notify_state_full(call_id, status, ms, error, affected, false);
+    }
+
+    fn notify_state_full(
+        &self,
+        call_id: u64,
+        status: CallStatus,
+        ms: u64,
+        error: Option<String>,
+        affected: Option<u64>,
+        schema_changed: bool,
+    ) {
         let mut params = json!({
             "call_id": call_id,
             "state": status.as_str(),
             "ms": ms,
         });
+        if schema_changed {
+            params["schema_changed"] = json!(true);
+        }
         if let Some(e) = error {
             params["error"] = json!(e);
         }
@@ -1502,7 +1537,7 @@ impl Server {
         Ok(json!({ "dangerous": reason.is_some(), "reason": reason }))
     }
 
-    /// Change or remove ONE row, named by its key.
+    /// Add, change or remove ONE row.
     ///
     /// Three things stand between a click in a grid and a changed table, and all
     /// three live HERE rather than in a client, because a client that forgets
@@ -1516,6 +1551,14 @@ impl Server {
     ///    touches nothing. A client cannot skip the question by not asking it.
     /// 3. The driver binds every value and rolls the write back if it turned
     ///    out to match anything other than one row.
+    ///
+    /// AN INSERT IS THE SAME DOOR WITH ONE RULE LESS. Rule 1 is about hitting
+    /// the right row, and a new row is not any row yet: it is refused if it
+    /// carries a key at all, and the table itself — its key, its types, its
+    /// constraints — is what refuses the rest. Rules 2 and 3 are unchanged,
+    /// which is why adding a row goes through here and not through `execute`
+    /// with a hand-built INSERT: the statement is still shown before it runs,
+    /// still bound rather than spliced, and still in the audit log.
     async fn row_write(&self, params: Json) -> anyhow::Result<Json> {
         #[derive(Deserialize)]
         struct P {
@@ -1526,8 +1569,21 @@ impl Server {
             confirm: bool,
         }
         let p: P = serde_json::from_value(params)?;
-        if !p.plan.delete && p.plan.set.is_empty() {
-            anyhow::bail!("nothing to change");
+        let mode = p.plan.mode()?;
+        match mode {
+            RowMode::Insert if p.plan.set.is_empty() => {
+                anyhow::bail!("nothing to insert \u{2014} a new row with no values in it is not a row")
+            }
+            RowMode::Update if p.plan.set.is_empty() => anyhow::bail!("nothing to change"),
+            _ => {}
+        }
+        // One column, twice. In a SET the second value silently wins; in an
+        // INSERT it is `(a, a) VALUES (…)` and the server refuses it in words
+        // about syntax. Either way the plan does not say one thing.
+        let mut named: Vec<&str> = p.plan.set.iter().map(|(c, _)| c.as_str()).collect();
+        named.sort_unstable();
+        if let Some(pair) = named.windows(2).find(|w| w[0] == w[1]) {
+            anyhow::bail!("{} is given twice in one row", pair[0]);
         }
         let driver_kind = self.conn_driver(p.conn_id)?;
         let driver = self.inner.registry.get(&driver_kind)?;
@@ -1540,44 +1596,65 @@ impl Server {
         }
 
         let conn = self.conn(p.conn_id)?;
-        let cols = conn.lock().await.columns(&p.plan.obj).await?;
-        let key_cols: Vec<&str> = cols
-            .iter()
-            .filter(|c| c.primary)
-            .map(|c| c.name.as_str())
-            .collect();
-        if key_cols.is_empty() {
-            anyhow::bail!(
-                "{} has no primary key, so one of its rows cannot be addressed exactly. \
-                 Matching on the other columns' values would be a guess, and a guess that \
-                 matches three rows writes three rows",
-                p.plan.obj.name
-            );
-        }
-        let sent: Vec<&str> = p.plan.key.iter().map(|(c, _)| c.as_str()).collect();
-        let mut want = key_cols.clone();
-        let mut got = sent.clone();
-        want.sort_unstable();
-        got.sort_unstable();
-        if want != got {
-            anyhow::bail!(
-                "the key must be exactly ({}) \u{2014} got ({})",
-                key_cols.join(", "),
-                sent.join(", ")
-            );
-        }
-        // Changing a key column would move the row rather than edit it, and the
-        // WHERE that found it would no longer describe it. That is a different
-        // operation and it is not this one.
-        if let Some((c, _)) = p
-            .plan
-            .set
-            .iter()
-            .find(|(c, _)| key_cols.contains(&c.as_str()))
-        {
-            anyhow::bail!(
-                "{c} is part of the key: changing it moves the row rather than editing it"
-            );
+        if mode == RowMode::Insert {
+            // A NEW ROW IS NOT ADDRESSED. No key is asked for and none is
+            // accepted: a client that sent one would be describing a row that
+            // is not there, and the likeliest reason it has one is that it
+            // meant to edit the row it got the key from.
+            //
+            // The object's columns are not consulted either, and deliberately
+            // not: in a document store the fields of a new document are
+            // whatever it has, and checking them against the fields the last
+            // sample happened to show would refuse the first document to carry
+            // a new one. What the row must be is the TABLE's rule — its
+            // columns, its types, its NOT NULLs, its key — and the server
+            // enforces it on every other insert too.
+            if !p.plan.key.is_empty() {
+                anyhow::bail!(
+                    "a new row is not addressed by a key \u{2014} everything it holds goes in `set`, \
+                     including the key columns somebody is filling in by hand"
+                );
+            }
+        } else {
+            let cols = conn.lock().await.columns(&p.plan.obj).await?;
+            let key_cols: Vec<&str> = cols
+                .iter()
+                .filter(|c| c.primary)
+                .map(|c| c.name.as_str())
+                .collect();
+            if key_cols.is_empty() {
+                anyhow::bail!(
+                    "{} has no primary key, so one of its rows cannot be addressed exactly. \
+                     Matching on the other columns' values would be a guess, and a guess that \
+                     matches three rows writes three rows",
+                    p.plan.obj.name
+                );
+            }
+            let sent: Vec<&str> = p.plan.key.iter().map(|(c, _)| c.as_str()).collect();
+            let mut want = key_cols.clone();
+            let mut got = sent.clone();
+            want.sort_unstable();
+            got.sort_unstable();
+            if want != got {
+                anyhow::bail!(
+                    "the key must be exactly ({}) \u{2014} got ({})",
+                    key_cols.join(", "),
+                    sent.join(", ")
+                );
+            }
+            // Changing a key column would move the row rather than edit it, and
+            // the WHERE that found it would no longer describe it. That is a
+            // different operation and it is not this one.
+            if let Some((c, _)) = p
+                .plan
+                .set
+                .iter()
+                .find(|(c, _)| key_cols.contains(&c.as_str()))
+            {
+                anyhow::bail!(
+                    "{c} is part of the key: changing it moves the row rather than editing it"
+                );
+            }
         }
 
         let statement = conn.lock().await.plan_row(&p.plan).await?;

@@ -91,6 +91,7 @@ const PG_META: DriverMeta = DriverMeta {
     hint: "SELECT * FROM table LIMIT 100",
     browse: "SELECT {columns} FROM {qualified} {clauses} LIMIT {limit};",
     browse_by_kind: &[],
+    count: "SELECT COUNT(*) AS n FROM {qualified};",
     query_form: &[],
     query_template: "",
     browse_form: crate::spec::SQL_BROWSE_FORM,
@@ -126,6 +127,7 @@ const CRDB_META: DriverMeta = DriverMeta {
     hint: "SELECT * FROM table LIMIT 100",
     browse: "SELECT {columns} FROM {qualified} {clauses} LIMIT {limit};",
     browse_by_kind: &[],
+    count: "SELECT COUNT(*) AS n FROM {qualified};",
     query_form: &[],
     query_template: "",
     browse_form: crate::spec::SQL_BROWSE_FORM,
@@ -166,6 +168,7 @@ const REDSHIFT_META: DriverMeta = DriverMeta {
     hint: "SELECT * FROM table LIMIT 100",
     browse: "SELECT {columns} FROM {qualified} {clauses} LIMIT {limit};",
     browse_by_kind: &[],
+    count: "SELECT COUNT(*) AS n FROM {qualified};",
     query_form: &[],
     query_template: "",
     browse_form: crate::spec::SQL_BROWSE_FORM,
@@ -753,11 +756,12 @@ impl Connection for PgConnection {
     }
 
     async fn plan_row(&mut self, plan: &RowPlan) -> anyhow::Result<String> {
-        Ok(super::rowsql::row_statement(plan, super::rowsql::POSTGRES).0)
+        Ok(super::rowsql::row_statement(plan, super::rowsql::POSTGRES)?.0)
     }
 
     async fn write_row(&mut self, plan: &RowPlan) -> anyhow::Result<RowOutcome> {
-        let (statement, binds) = super::rowsql::row_statement(plan, super::rowsql::POSTGRES);
+        let mode = plan.mode()?;
+        let (statement, binds) = super::rowsql::row_statement(plan, super::rowsql::POSTGRES)?;
         let bound: Vec<Bound> = binds.iter().map(|v| Bound(super::rowsql::bind_of(v))).collect();
         let params: Vec<&(dyn ToSql + Sync)> = bound.iter().map(|b| b as &(dyn ToSql + Sync)).collect();
         // A TRANSACTION, not because two statements run, but because one can
@@ -775,7 +779,7 @@ impl Connection for PgConnection {
         if affected != 1 {
             // Dropping `tx` rolls it back. A write that hit three rows is not a
             // write that succeeded with a surprising number.
-            anyhow::bail!("that key matched {affected} row(s), not one \u{2014} nothing was written");
+            return Err(super::rowsql::wrong_count(mode, affected));
         }
         tx.commit().await.map_err(|e| anyhow::anyhow!("cannot commit: {e}"))?;
         Ok(RowOutcome { statement, affected })

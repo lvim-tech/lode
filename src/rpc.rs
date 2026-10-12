@@ -237,7 +237,65 @@ use serde_json::json;
 ///     watching the wallet shut behind you. It also starts the agent when
 ///     none is running — which is not a way round the gate, since a fresh
 ///     agent is locked and asks.
-pub const PROTO: u32 = 25;
+/// 26. `DdlOp.scope`, repeating groups in a form, and `schema_changed`.
+///
+///     `scope` says WHERE an operation belongs — on a column, on an index, on
+///     the object, or making a new one — so a client filters a declared list
+///     instead of recognising operations by name. `AskKind::Rows` is a
+///     REPEATING group (a new table's columns, each written with the
+///     dialect's own `DdlRow.template`) and `AskKind::Flag` is a word the
+///     dialect spells (` NOT NULL`), so a form is still built entirely from
+///     the declaration. `query.state` carries `schema_changed` where a
+///     statement was one that changes the schema — the driver's own answer,
+///     since `{"create": …}` is a schema change in mongo and
+///     `{"find": …}` is not, and a client cannot tell from the text.
+/// 27. `row.write` can ADD a row: `insert: true`, `key` empty, `set` holding
+///     the whole of the new row.
+///
+///     The same door as the edit and the removal, minus the one rule that is
+///     about hitting the right row: a new row is not any row yet. It is
+///     refused if it carries a key, and the TABLE — its types, its NOT NULLs,
+///     its own key — is what refuses the rest, exactly as on any other insert.
+///     Everything else holds: nothing is written without `confirm`, the
+///     statement is shown first, values are bound and never spliced, and the
+///     write is in the audit log. Where a row cannot be added at all (a Redis
+///     string key holds one value; a stream entry is not a grid row) the
+///     driver says so in a sentence.
+///
+///     Additive: `insert` defaults to false, so a client that never sends it
+///     is unaffected, and `caps.edit` covers all three — a driver that can
+///     keep the promise for one keeps it for the others.
+/// 28. `DriverMeta.count`, and `kind` on an object's columns.
+///
+///     `DriverMeta.count`: how to count what one object holds, as a template.
+///
+///     A browse is BOUNDED — it reads a page, or whatever limit a client put in
+///     the template — so it can say how much it read and never how much there
+///     is. "1–20 of 536" needs the 536 from somewhere, and that somewhere was
+///     a client writing `SELECT COUNT(*) AS n FROM …` itself, per dialect —
+///     the last thing of that shape left in one.
+///
+///     A template beside `browse` rather than a method, for the same reason:
+///     the client holds every value. What it must not do is invent the words,
+///     and the words differ — CQL's COUNT takes no alias, a document store
+///     counts with a command, and a key/value store, an object listing, a log
+///     stream and a time series have no cheap count at all. Those declare an
+///     EMPTY template, which says "do not ask me": a client then shows no
+///     total instead of paying for a full scan or, worse, showing an
+///     approximation as a fact.
+///
+///     Additive: a client that never reads it behaves exactly as before, and
+///     one that does falls back to "unknown" where it is absent or empty. An
+///     external driver may declare its own, the same way it declares `browse`.
+///
+///     `schema.columns` rows now carry `kind` as well — the same eight words a
+///     RESULT column has carried since 18, derived in the same one table. The
+///     columns of an OBJECT are what a form for a NEW row is built over, and
+///     there a client that guessed from the type name would send `"2"` to a
+///     column that wanted `2`: `INTEGER`, `int8`, `Int64` and `NUMBER(38,0)`
+///     are one answer written four ways, and the engine already knows which.
+///     Additive: one more field on a row that had four.
+pub const PROTO: u32 = 28;
 
 /// One decoded incoming request.
 #[derive(Debug, Deserialize)]

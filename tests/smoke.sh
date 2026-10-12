@@ -227,9 +227,27 @@ check "and the driver's own word is still there" \
 # the client fills them in — so what is checkable here is that they arrive and
 # that each dialect carries its own spelling. SQLite names an index without the
 # table in DROP INDEX; SQL Server needs it. Both are in the handshake.
+# Not a pinned COUNT: an operation added to a dialect is ordinary, and a
+# check that has to be edited for it is a check people learn to edit without
+# reading. What is held down is that they arrive at all.
 check "sqlite declares its schema changes" \
-    "$(printf '%s' "$HELLO" | jq -r '[.result.drivers[] | select(.kind == "sqlite") | .ddl_ops | length] | add')" \
-    "5"
+    "$(printf '%s' "$HELLO" | jq -r '[.result.drivers[] | select(.kind == "sqlite") | .ddl_ops | length] | add >= 5')" \
+    "true"
+# The one that MAKES something says so, because `{qualified}` is built from
+# the name somebody types rather than from a table that is not there yet.
+check "and the one that makes a table says so" \
+    "$(printf '%s' "$HELLO" | jq -r '[.result.drivers[] | select(.kind == "sqlite") | .ddl_ops[] | select(.scope == "new") | .op] | join(",")')" \
+    "create_table"
+# And the one done TO the table. Each op says which it is, so a client filters
+# a menu instead of guessing from the op's name — which is what it used to do.
+check "and the one done to the table itself" \
+    "$(printf '%s' "$HELLO" | jq -r '[.result.drivers[] | select(.kind == "sqlite") | .ddl_ops[] | select(.scope == "object") | .op] | join(",")')" \
+    "drop_table"
+# A column of a new table is a row of its own, with the DIALECT's words for
+# the flags — `NOT NULL` is not something a client works out from a key.
+check "and a column of it carries the dialect's own words" \
+    "$(printf '%s' "$HELLO" | jq -r '[.result.drivers[] | select(.kind == "sqlite") | .ddl_ops[] | select(.scope == "new") | .asks[] | select(.key == "columns") | .kind.rows.row.asks[] | select(.key == "null") | .kind.flag.on] | join("")')" \
+    " NOT NULL"
 check "and renames a column the standard way" \
     "$(printf '%s' "$HELLO" | jq -r '[.result.drivers[] | select(.kind == "sqlite") | .ddl_ops[] | select(.op == "rename_column") | .template] | join("")')" \
     "ALTER TABLE {qualified} RENAME COLUMN {column} TO {to};"
@@ -238,6 +256,39 @@ check "and renames a column the standard way" \
 check "redis declares none" \
     "$(printf '%s' "$HELLO" | jq -r '[.result.drivers[] | select(.kind == "redis") | .ddl_ops | length] | add')" \
     "0"
+
+# HOW MANY DOES IT HOLD. A browse is bounded — it reads a page — so it can say
+# how much it read and never how much there is. The total comes from a template
+# of its own, and the words are the dialect's: CQL's COUNT takes no alias, a
+# document store counts with a command, and several engines cannot be asked at
+# all and say so with an empty template.
+check "sqlite declares how to count an object" \
+    "$(printf '%s' "$HELLO" | jq -r '[.result.drivers[] | select(.kind == "sqlite") | .count] | join("")')" \
+    "SELECT COUNT(*) AS n FROM {qualified};"
+check "cassandra's carries no alias, because CQL takes none" \
+    "$(printf '%s' "$HELLO" | jq -r '[.result.drivers[] | select(.kind == "cassandra") | .count | contains(" AS ")] | join("")')" \
+    "false"
+check "mongo counts with a command, not a statement" \
+    "$(printf '%s' "$HELLO" | jq -r '[.result.drivers[] | select(.kind == "mongodb") | .count] | join("")')" \
+    "{\"count\": \"{name}\"}"
+# Empty is an ANSWER: "do not ask me". A client then shows no total rather than
+# paying for a full scan, or showing an approximation as a fact.
+check "a key/value store declares no count at all" \
+    "$(printf '%s' "$HELLO" | jq -r '[.result.drivers[] | select(.kind == "redis") | .count] | join("")')" \
+    ""
+# And the declared template, FILLED IN AND RUN, is the table's real total. The
+# table above holds five rows; nothing in this check knows that number from
+# anywhere but the database.
+COUNT_SQL=$(printf '%s' "$HELLO" | jq -r '[.result.drivers[] | select(.kind == "sqlite") | .count] | join("")' | sed 's/{qualified}/t/')
+send "{\"id\":76,\"method\":\"query.execute\",\"params\":{\"conn_id\":$CID,\"statement\":\"$COUNT_SQL\"}}"
+CNTEXEC=$(await '.id == 76')
+CNTCALL=$(printf '%s' "$CNTEXEC" | jq -r '.result.call_id')
+await ".method == \"query.state\" and .params.call_id == $CNTCALL" >/dev/null
+send "{\"id\":77,\"method\":\"query.page\",\"params\":{\"call_id\":$CNTCALL,\"from\":0,\"n\":1}}"
+CNTPAGE=$(await '.id == 77')
+check "and running it gives the object's real total" \
+    "$(printf '%s' "$CNTPAGE" | jq -r '.result.rows[0][0]')" \
+    "5"
 
 # WHAT POINTS WHERE. `customer_id` looks like a reference and `parent` does
 # not, and both guesses are wrong about half the schemas in the world — so the
@@ -253,6 +304,13 @@ check "and the column it points at" \
     "id"
 # A column that is NOT a key says nothing rather than saying no: the field is
 # absent, which is what `skip_serializing_if` is for.
+# And what the column's values ARE, in the engine's eight words rather than in
+# this driver's vocabulary. The result columns have carried this since protocol
+# 18; an object's columns are what a form for a NEW row is built over, which is
+# where `INTEGER` / `int8` / `Int64` / `NUMBER(38,0)` being one idea matters.
+check "an object's columns say their kind" \
+    "$(printf '%s' "$FKC" | jq -r '[.result.columns[] | select(.name == "t_id") | .kind] | join(",")')" \
+    "integer"
 check "a plain column carries no reference" \
     "$(printf '%s' "$FKC" | jq -r '[.result.columns[] | select(.name == "note") | has("references")] | join(",")')" \
     "false"

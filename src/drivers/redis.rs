@@ -88,6 +88,11 @@ const META: DriverMeta = DriverMeta {
     hint: "KEYS *",
     browse: "TYPE {name}",
     browse_by_kind: BROWSE_BY_KIND,
+    // A key is not a table. What "how many" means depends on what the key
+    // IS — a list's length, a hash's fields, a string's one value — and
+    // there is no one command that answers it; the browse shows the whole
+    // key anyway, so a total would be counting what is already on screen.
+    count: "",
     query_form: &[],
     query_template: "",
     browse_form: &[],
@@ -224,6 +229,22 @@ impl Driver for RedisDriver {
         }
     }
 
+    /// The keyspace IS the tree here, so what changes it is what makes or
+    /// unmakes a KEY — not what changes a value inside one.
+    ///
+    /// `SET` on a key that is already there changes nothing a tree shows, and
+    /// telling that apart would mean asking the server first; counting it as
+    /// a change costs one SCAN and is never wrong in the other direction.
+    fn changes_schema(&self, statement: &str) -> bool {
+        let verb = statement.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+        matches!(
+            verb.as_str(),
+            "SET" | "SETEX" | "SETNX" | "MSET" | "GETSET" | "DEL" | "UNLINK" | "RENAME" | "COPY"
+                | "RESTORE" | "HSET" | "HDEL" | "LPUSH" | "RPUSH" | "SADD" | "SREM" | "ZADD"
+                | "ZREM" | "XADD" | "XDEL" | "FLUSHALL" | "FLUSHDB"
+        )
+    }
+
     async fn connect(&self, spec: &ConnSpec, net: NetContext) -> anyhow::Result<Box<dyn Connection>> {
         let host = spec.param("host")?;
         let port = spec.port(6379);
@@ -341,10 +362,19 @@ struct Shape {
     write: Option<&'static str>,
     /// The command that removes the row: `HDEL`, `SREM`, `ZREM`, `XDEL`, `DEL`.
     remove: Option<&'static str>,
+    /// The command that ADDS a row, and it is deliberately not the one that
+    /// changes a row: `HSETNX` rather than `HSET`, `ZADD NX` rather than
+    /// `ZADD`. Adding a row that turns out to be there already must not
+    /// overwrite it — that is somebody else's row going missing under an
+    /// action called "add" — so the add is the form of the command that
+    /// refuses instead, and the refusal is reported.
+    add: Option<&'static str>,
     /// Why a list cannot have a row removed, or a stream entry changed. Said
     /// instead of doing, and said in the driver because it is a fact about
     /// Redis.
     note: &'static str,
+    /// Why a row cannot be ADDED to a key of this kind, where it cannot.
+    add_note: &'static str,
 }
 
 /// The shape of a key of this kind, or `None` for a kind this driver does not
@@ -358,14 +388,19 @@ fn shape_of(kind: &str) -> Option<Shape> {
             value: Some("value"),
             write: Some("SET"),
             remove: Some("DEL"),
+            add: None,
             note: "",
+            add_note: "a string key holds exactly ONE value \u{2014} there is no second row to add \
+                       to it, only that one to change",
         }),
         "hash" => Some(Shape {
             key: "field",
             value: Some("value"),
             write: Some("HSET"),
             remove: Some("HDEL"),
+            add: Some("HSETNX"),
             note: "",
+            add_note: "",
         }),
         // LSET writes by index. Nothing REMOVES by index: LREM removes by
         // value, which is a different row from the one that was pointed at.
@@ -374,8 +409,14 @@ fn shape_of(kind: &str) -> Option<Shape> {
             value: Some("value"),
             write: Some("LSET"),
             remove: None,
+            // At the END. A list element can be put anywhere by index, but
+            // not by ADDING one: LINSERT places it next to a value, not at a
+            // position, so "add a row" to a list is RPUSH and the new row's
+            // index is wherever that lands.
+            add: Some("RPUSH"),
             note: "a list element is removed by VALUE (LREM), not by position, so removing this row \
                    would mean removing every element equal to it",
+            add_note: "",
         }),
         // The member IS the row. Changing it would be removing one member and
         // adding another, which is not an edit of this one.
@@ -384,14 +425,18 @@ fn shape_of(kind: &str) -> Option<Shape> {
             value: None,
             write: None,
             remove: Some("SREM"),
+            add: Some("SADD"),
             note: "a set member is its own value: there is nothing else about it to change",
+            add_note: "",
         }),
         "zset" => Some(Shape {
             key: "member",
             value: Some("score"),
             write: Some("ZADD"),
             remove: Some("ZREM"),
+            add: Some("ZADD NX"),
             note: "",
+            add_note: "",
         }),
         // An entry already written cannot be rewritten; it can be dropped.
         "stream" => Some(Shape {
@@ -399,7 +444,10 @@ fn shape_of(kind: &str) -> Option<Shape> {
             value: None,
             write: None,
             remove: Some("XDEL"),
+            add: None,
             note: "a stream entry is immutable once written \u{2014} it can be dropped (XDEL), not edited",
+            add_note: "a stream entry carries FIELDS of its own and XADD names them, which a grid \
+                       of entry ids has nowhere to put \u{2014} add one with an XADD command",
         }),
         _ => None,
     }
@@ -440,6 +488,76 @@ fn row_command(kind: &str, key: &str, plan: &RowPlan) -> anyhow::Result<(Vec<Str
     let sh = shape_of(kind).ok_or_else(|| {
         anyhow::anyhow!("a {kind} key has no rows this driver knows how to address")
     })?;
+
+    // ADDING ONE. There is no key to take an address from — the row does not
+    // exist yet — so both what names the new row and what it holds come out of
+    // `set`, which is where a client puts the whole of a new row.
+    if plan.mode()? == crate::spec::RowMode::Insert {
+        let verb = sh.add.ok_or_else(|| anyhow::anyhow!("{}", sh.add_note))?;
+        let given = |column: &str| -> Option<String> {
+            plan.set.iter().find(|(c, _)| c == column).map(|(_, v)| arg_of(v))
+        };
+        let need = |column: &str| -> anyhow::Result<String> {
+            given(column).ok_or_else(|| {
+                anyhow::anyhow!("a new row in a {kind} key needs its {column}")
+            })
+        };
+        return match verb {
+            // HSETNX key field value — it REFUSES a field that is there
+            // rather than replacing it. See `Shape::add`.
+            "HSETNX" => {
+                let field = need(sh.key)?;
+                let value = need("value")?;
+                Ok((
+                    vec![verb.to_string(), key.to_string(), field.clone(), value],
+                    format!("HSETNX {key} {field} ?"),
+                ))
+            }
+            // RPUSH key value — at the end, so the index is not a choice
+            // somebody can make, and one typed in would be ignored silently.
+            "RPUSH" => {
+                if given(sh.key).is_some() {
+                    anyhow::bail!(
+                        "a list element is added at the END (RPUSH), so its {} is not chosen \u{2014} \
+                         leave it blank",
+                        sh.key
+                    );
+                }
+                let value = need("value")?;
+                Ok((
+                    vec![verb.to_string(), key.to_string(), value],
+                    format!("RPUSH {key} ?"),
+                ))
+            }
+            // SADD key member — the member IS the row, and a member already
+            // in the set answers 0, which `write_row` reports.
+            "SADD" => {
+                let member = need(sh.key)?;
+                Ok((
+                    vec![verb.to_string(), key.to_string(), member.clone()],
+                    format!("SADD {key} {member}"),
+                ))
+            }
+            // ZADD key NX score member — NX for the same reason HSETNX is
+            // used: a member already there keeps the score it has.
+            "ZADD NX" => {
+                let member = need(sh.key)?;
+                let score = need("score")?;
+                Ok((
+                    vec![
+                        "ZADD".to_string(),
+                        key.to_string(),
+                        "NX".to_string(),
+                        score,
+                        member.clone(),
+                    ],
+                    format!("ZADD {key} NX ? {member}"),
+                ))
+            }
+            other => anyhow::bail!("{other} is not a write this driver builds"),
+        };
+    }
+
     let (_, addr) = plan
         .key
         .iter()
@@ -917,20 +1035,39 @@ impl Connection for RedisConnection {
         Ok(row_command(&kind, &plan.obj.name, plan)?.1)
     }
 
-    /// Change or remove one row of a key.
+    /// Add, change or remove one row of a key.
     ///
     /// There is no transaction here and none is needed: every command this
     /// builds addresses exactly ONE thing by name — a field, an index, a
     /// member, the key itself — so it cannot touch a second row by being
     /// wrong about a WHERE. That is the same promise the SQL drivers keep with
     /// a transaction, kept instead by the shape of the command.
+    ///
+    /// An ADD is the same shape with one more thing to report: `HSETNX`,
+    /// `SADD` and `ZADD NX` answer 0 for a row that was already there and
+    /// leave it alone, so a 0 is a refusal and is said rather than counted as
+    /// a write.
     async fn write_row(&mut self, plan: &RowPlan) -> anyhow::Result<RowOutcome> {
+        let mode = plan.mode()?;
         let kind = self.kind_of(&plan.obj.name).await?;
         let (argv, statement) = row_command(&kind, &plan.obj.name, plan)?;
+        // RPUSH answers with the list's new LENGTH; every other add answers 1
+        // for "added" and 0 for "it was already there", which is a refusal and
+        // has to be said rather than counted as a write.
+        let refuses = argv.first().map(String::as_str) != Some("RPUSH");
         let reply = self.command(&argv).await?;
         // A removal says HOW MANY it removed, and zero means the row was
         // already gone — which is not a failure and is not a success either.
         let affected = match reply {
+            RValue::Int(n) if mode == crate::spec::RowMode::Insert => {
+                if refuses && n == 0 {
+                    anyhow::bail!(
+                        "that row is already in this key \u{2014} nothing was written, because the \
+                         one that is there is not this write's to replace"
+                    );
+                }
+                1
+            }
             RValue::Int(n) if plan.delete => {
                 if n == 0 {
                     anyhow::bail!("that row was not there any more \u{2014} nothing was removed");
@@ -1045,6 +1182,79 @@ mod row_tests {
             "delete": delete,
         }))
         .expect("a plan")
+    }
+
+    /// A new row: no key at all, and everything in `set`.
+    fn new_row(obj: &str, set: Vec<(&str, serde_json::Value)>) -> RowPlan {
+        serde_json::from_value(json!({
+            "obj": { "name": obj, "schema": "keyspace" },
+            "set": set.into_iter().map(|(c, v)| json!([c, v])).collect::<Vec<_>>(),
+            "insert": true,
+        }))
+        .expect("a plan")
+    }
+
+    /// ADDING a hash field is HSETNX, not HSET: a field that is already there
+    /// is somebody's data, and "add a row" must not be the thing that
+    /// overwrites it.
+    #[test]
+    fn a_new_hash_field_refuses_to_replace_one() {
+        let p = new_row("user:1", vec![("field", json!("nick")), ("value", json!("ada"))]);
+        let (argv, shown) = row_command("hash", "user:1", &p).expect("a hash takes a new field");
+        assert_eq!(argv, vec!["HSETNX", "user:1", "nick", "ada"]);
+        assert_eq!(shown, "HSETNX user:1 nick ?", "the value does not appear in the log");
+    }
+
+    /// A list element is added at the END, so the index is not a choice — and
+    /// an index somebody typed anyway is refused rather than ignored.
+    #[test]
+    fn a_new_list_element_goes_at_the_end() {
+        let p = new_row("queue", vec![("value", json!("x"))]);
+        let (argv, shown) = row_command("list", "queue", &p).expect("a list takes a new element");
+        assert_eq!(argv, vec!["RPUSH", "queue", "x"]);
+        assert_eq!(shown, "RPUSH queue ?");
+
+        let with_index = new_row("queue", vec![("index", json!(2)), ("value", json!("x"))]);
+        let err = row_command("list", "queue", &with_index).expect_err("refused");
+        assert!(err.to_string().contains("not chosen"), "{err}");
+    }
+
+    #[test]
+    fn a_new_set_member_is_the_row() {
+        let p = new_row("tags", vec![("member", json!("rust"))]);
+        let (argv, _) = row_command("set", "tags", &p).expect("a set takes a new member");
+        assert_eq!(argv, vec!["SADD", "tags", "rust"]);
+    }
+
+    /// NX, for the same reason as HSETNX: a member already there keeps its
+    /// score.
+    #[test]
+    fn a_new_sorted_set_member_keeps_an_existing_score() {
+        let p = new_row("board", vec![("member", json!("ada")), ("score", json!(42))]);
+        let (argv, shown) = row_command("zset", "board", &p).expect("a zset takes a new member");
+        assert_eq!(argv, vec!["ZADD", "board", "NX", "42", "ada"]);
+        assert_eq!(shown, "ZADD board NX ? ada");
+    }
+
+    /// The two kinds with no room for another row say so, by name.
+    #[test]
+    fn a_string_key_and_a_stream_say_why_a_row_cannot_be_added() {
+        let one = new_row("greeting", vec![("value", json!("hi"))]);
+        let err = row_command("string", "greeting", &one).expect_err("refused");
+        assert!(err.to_string().contains("exactly ONE value"), "{err}");
+
+        let entry = new_row("events", vec![("id", json!("1-1"))]);
+        let err = row_command("stream", "events", &entry).expect_err("refused");
+        assert!(err.to_string().contains("XADD"), "{err}");
+    }
+
+    /// A new row that leaves out the one thing that names it is refused with
+    /// the name of what is missing — not with a command the server rejects.
+    #[test]
+    fn a_new_row_missing_its_own_name_is_refused_here() {
+        let p = new_row("user:1", vec![("value", json!("ada"))]);
+        let err = row_command("hash", "user:1", &p).expect_err("refused");
+        assert!(err.to_string().contains("field"), "{err}");
     }
 
     /// The point of the whole thing: a hash row is a field, and the command

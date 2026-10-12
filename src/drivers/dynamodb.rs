@@ -132,6 +132,9 @@ const META: DriverMeta = DriverMeta {
     hint: r#"{"TableName": "things", "Limit": 50}"#,
     browse: r#"{{"TableName": "{name}", "Limit": {limit}}}"#,
     browse_by_kind: &[],
+    // Counting means scanning the table, and the service's own item count is
+    // hours stale. Neither is a number to show somebody as a total.
+    count: "",
     query_form: QUERY_FORM,
     query_template: r#"{{"TableName": "{name}", "Limit": {limit}{fragments}}}"#,
     browse_form: &[],

@@ -317,6 +317,13 @@ pub struct Tab {
     /// that IS the unit somebody thinks in, and all its changed fields go in
     /// one `row.write` — one classification, one confirmation, one audit row.
     pub editing_doc: Option<usize>,
+    /// A NEW ROW being typed, for this object.
+    ///
+    /// A flag and not an index, because a new row has no index: it is not in
+    /// the result and it is not anywhere else either until the engine writes
+    /// it. What is typed into it lives in the client's boxes under
+    /// `new-{column}`, like every other form here.
+    pub inserting: bool,
     /// What the visual builder has been told so far.
     pub builder: Builder,
     /// Which measurement the chart is drawing, when the result has several.
@@ -748,6 +755,9 @@ pub struct PendingWrite {
     pub key: Vec<(String, Value)>,
     pub set: Vec<(String, Value)>,
     pub delete: bool,
+    /// Adding a row rather than changing one. Then `key` is empty and `row`
+    /// names no row in the result, because there is not one yet.
+    pub insert: bool,
     pub row: usize,
 }
 
@@ -893,6 +903,7 @@ impl Tab {
             ddl: None,
             editing: None,
             editing_doc: None,
+            inserting: false,
             builder: Builder::default(),
             chart_col: None,
             chart_measure: None,
@@ -2712,7 +2723,15 @@ mod tests {
     /// Numbers compare as numbers and NULL goes last, both ways — a NULL is not
     /// a small value and sorting it to the top would say it was.
     fn tabcol(name: &str, primary: bool) -> TableColumn {
-        TableColumn { name: name.into(), type_name: String::new(), primary, references: None }
+        TableColumn {
+            name: name.into(),
+            type_name: String::new(),
+            // A driver that declares no type gets `unknown` from the engine, which
+            // is what a column of this fixture is.
+            kind: "unknown".into(),
+            primary,
+            references: None,
+        }
     }
 
     fn table_tab() -> Tab {

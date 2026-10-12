@@ -42,7 +42,13 @@ pub struct Caps {
     /// collector, SQLite has a handful of PRAGMAs about a file, and a driver
     /// speaking to someone else's hosted service may be allowed none of it.
     pub metrics: bool,
-    /// Can change ONE addressed row (`row.write`).
+    /// Can write ONE row (`row.write`): add it, change it, or remove it.
+    ///
+    /// One flag for all three, because they are one promise kept three times.
+    /// Where a particular row cannot be ADDED — a string key already holds
+    /// its one value, a stream entry is not a grid row — the driver says so
+    /// in its own words when it is asked to, which is a sentence rather than a
+    /// missing button.
     ///
     /// Claimed only by a driver that can do it SAFELY — that is, one that binds
     /// values as parameters rather than pasting them into a string, and that can
@@ -135,6 +141,26 @@ pub struct DriverMeta {
     /// the node kind keeps the knowledge here, where the driver already decides
     /// what to call each node, instead of in a client matching on driver names.
     pub browse_by_kind: &'static [(&'static str, &'static str)],
+    /// How to COUNT what one object holds, as a template.
+    ///
+    /// `{qualified}`, `{name}` and `{schema}` are substituted as in `browse`. The
+    /// answer is ONE row whose first number is the total — which is the whole of
+    /// what a client needs to say "1–20 of 536" beside a browse that read the
+    /// first page, and the number a browse itself can never report, because a
+    /// bounded read knows only how much it read.
+    ///
+    /// A template rather than a method, for the same reason `browse` is one: the
+    /// client holds every value, and a round trip to format a string is a round
+    /// trip to format a string. What a client must not do is INVENT the words,
+    /// and the words differ: CQL takes no column alias here, a document store
+    /// counts with a command rather than a statement, and several of these
+    /// engines cannot be asked at all.
+    ///
+    /// EMPTY where there is no cheap count — a Redis key, an object listing, a
+    /// log stream, a time series. A client then says the total is unknown instead
+    /// of paying for a full scan to learn it; saying nothing is the honest
+    /// answer, and saying zero would be a lie.
+    pub count: &'static str,
     /// The fields of a structured query bar. EMPTY means this engine is typed
     /// as free text in an editor, which is what every SQL driver wants.
     pub query_form: &'static [QueryFieldSpec],
@@ -269,10 +295,35 @@ pub struct DdlOp {
     /// about it first. Now a driver that declares a new op gets a form for it
     /// and nothing in the client changes.
     pub asks: &'static [DdlAsk],
+    /// WHAT THIS IS DONE TO, and therefore where a client offers it.
+    ///
+    /// The client used to work this out: it filtered a column's menu with
+    /// `if index { op == "drop_index" } else { op != "drop_index" }`, which
+    /// is a guess from the one op's name and is wrong for the next op any
+    /// dialect declares. A driver says it now, and a menu is a filter rather
+    /// than a list of special cases.
+    pub scope: DdlScope,
+}
+
+/// What a schema change is done TO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DdlScope {
+    /// A column of a table — adding one, renaming it, changing its type, and
+    /// indexing it, which is offered where the columns are.
+    Column,
+    /// An index that already exists.
+    Index,
+    /// The table or collection ITSELF: dropping it.
+    Object,
+    /// Something that is not there yet. `{qualified}` is built from the ask
+    /// called `name` rather than from an object, because there is none —
+    /// without which a client writes `CREATE TABLE .users`.
+    New,
 }
 
 /// One hole in a `DdlOp`'s template, and what belongs in it.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 pub struct DdlAsk {
     /// The `{key}` it fills.
     pub key: &'static str,
@@ -300,8 +351,42 @@ pub enum AskKind {
     Columns,
     /// The name of an index that already exists.
     Index,
-    /// On or off. The template gets the word for on, or nothing.
-    Flag,
+    /// On or off, with the exact text the template gets for each.
+    ///
+    /// The words are HERE because they are the dialect's. A client that
+    /// derived them from the key — `unique` → `UNIQUE` — happened to be right
+    /// once and is wrong for every other flag there is: `NOT NULL` is not
+    /// `NULL`, `PRIMARY KEY` is not `KEY`, and a command document wants
+    /// `true` and `false` rather than a word at all. Deriving them also meant
+    /// every client had to derive them the same way, which is the thing this
+    /// whole declaration exists to stop.
+    Flag {
+        on: &'static str,
+        off: &'static str,
+    },
+    /// A REPEATING GROUP: as many rows as somebody adds, each written with
+    /// `row.template` and joined with `row.join`.
+    ///
+    /// `CREATE TABLE` is the reason. Its columns are not one value and not a
+    /// list of names either — each is a name, a type and some flags — and
+    /// none of that can be said with a single box. The row's own template is
+    /// the dialect's too, so what a column looks like is still the driver's
+    /// to say and not the form's.
+    Rows {
+        row: &'static DdlRow,
+    },
+}
+
+/// One row of a repeating group: what it is written with, and what it asks.
+///
+/// `asks` are filled per ROW, and the keys they fill are the holes in
+/// `template` — the same contract as `DdlOp`, one level down.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct DdlRow {
+    pub template: &'static str,
+    pub asks: &'static [DdlAsk],
+    /// What goes between two rows: `", "` for a column list.
+    pub join: &'static str,
 }
 
 /// One type a dialect's columns can be declared with.
@@ -513,8 +598,71 @@ pub const ASK_INDEX: &[DdlAsk] = &[
 pub const ASK_UNIQUE_INDEX: &[DdlAsk] = &[
     DdlAsk { key: "index", label: "Name", kind: AskKind::Text, suggest: "idx_{table}_{column}" },
     DdlAsk { key: "columns", label: "Columns", kind: AskKind::Columns, suggest: "{column}" },
-    DdlAsk { key: "unique", label: "Unique", kind: AskKind::Flag, suggest: "" },
+    DdlAsk { key: "unique", label: "Unique", kind: AskKind::Flag { on: "UNIQUE", off: "" }, suggest: "" },
 ];
+/// ONE COLUMN of a new table, in the spelling nearly every dialect shares.
+///
+/// The flags carry their own words, so `NOT NULL` is not something a client
+/// works out from a key called `null`.
+pub const SQL_COLUMN_ROW: DdlRow = DdlRow {
+    template: "{name} {type}{null}{key}",
+    asks: &[
+        DdlAsk { key: "name", label: "Name", kind: AskKind::Text, suggest: "" },
+        DdlAsk { key: "type", label: "Type", kind: AskKind::Type, suggest: "" },
+        DdlAsk {
+            key: "null",
+            label: "Not null",
+            kind: AskKind::Flag { on: " NOT NULL", off: "" },
+            suggest: "",
+        },
+        DdlAsk {
+            key: "key",
+            label: "Key",
+            kind: AskKind::Flag { on: " PRIMARY KEY", off: "" },
+            suggest: "",
+        },
+    ],
+    join: ", ",
+};
+
+/// ClickHouse's column is just a name and a type.
+///
+/// It has no `NOT NULL` — a column is nullable only by being declared
+/// `Nullable(T)` — and no per-column primary key: the key is the table's
+/// `ORDER BY`. Offering either would be offering a statement the server
+/// refuses.
+pub const CLICKHOUSE_COLUMN_ROW: DdlRow = DdlRow {
+    template: "{name} {type}",
+    asks: &[
+        DdlAsk { key: "name", label: "Name", kind: AskKind::Text, suggest: "" },
+        DdlAsk { key: "type", label: "Type", kind: AskKind::Type, suggest: "" },
+    ],
+    join: ", ",
+};
+
+pub const ASK_NEW_TABLE: &[DdlAsk] = &[
+    DdlAsk { key: "name", label: "Name", kind: AskKind::Text, suggest: "" },
+    DdlAsk {
+        key: "columns",
+        label: "Columns",
+        kind: AskKind::Rows { row: &SQL_COLUMN_ROW },
+        suggest: "",
+    },
+];
+
+pub const ASK_NEW_CLICKHOUSE_TABLE: &[DdlAsk] = &[
+    DdlAsk { key: "name", label: "Name", kind: AskKind::Text, suggest: "" },
+    DdlAsk {
+        key: "columns",
+        label: "Columns",
+        kind: AskKind::Rows { row: &CLICKHOUSE_COLUMN_ROW },
+        suggest: "",
+    },
+    // MergeTree wants one, and `tuple()` is the documented way to say "no
+    // order at all" — which is a choice, not a default this client invents.
+    DdlAsk { key: "order", label: "Order by", kind: AskKind::Text, suggest: "tuple()" },
+];
+
 pub const ASK_DROP_INDEX: &[DdlAsk] =
     &[DdlAsk { key: "index", label: "Index", kind: AskKind::Index, suggest: "{index}" }];
 
@@ -530,30 +678,54 @@ pub const SQL_DDL_COMMON: &[DdlOp] = &[
         label: "Add a column\u{2026}",
         template: "ALTER TABLE {qualified} ADD COLUMN {column} {type};",
         asks: ASK_NEW_COLUMN,
+        scope: DdlScope::Column,
     },
     DdlOp {
         op: "rename_column",
         label: "Rename this column\u{2026}",
         template: "ALTER TABLE {qualified} RENAME COLUMN {column} TO {to};",
         asks: ASK_RENAME,
+        scope: DdlScope::Column,
     },
     DdlOp {
         op: "drop_column",
         label: "Drop this column",
         template: "ALTER TABLE {qualified} DROP COLUMN {column};",
         asks: ASK_COLUMN,
+        scope: DdlScope::Column,
     },
     DdlOp {
         op: "create_index",
         label: "Index these columns\u{2026}",
         template: "CREATE {unique} INDEX {index} ON {qualified} ({columns});",
         asks: ASK_UNIQUE_INDEX,
+        scope: DdlScope::Column,
     },
     DdlOp {
         op: "drop_index",
         label: "Drop this index",
         template: "DROP INDEX {index};",
         asks: ASK_DROP_INDEX,
+        scope: DdlScope::Index,
+    },
+    // [5] — the only one of these that is opened on a SCHEMA rather than on
+    // something that already exists.
+    DdlOp {
+        op: "create_table",
+        label: "New table\u{2026}",
+        template: "CREATE TABLE {qualified} ({columns});",
+        asks: ASK_NEW_TABLE,
+        scope: DdlScope::New,
+    },
+    // [6] — done to the table itself. It asks nothing: what it is done to is
+    // what was clicked, and the question it raises is not a box to fill in
+    // but whether to run it at all, which `classify` answers.
+    DdlOp {
+        op: "drop_table",
+        label: "Drop this table",
+        template: "DROP TABLE {qualified};",
+        asks: &[],
+        scope: DdlScope::Object,
     },
 ];
 
@@ -568,9 +740,12 @@ pub const SQL_DDL_OPS: &[DdlOp] = &[
         label: "Change this column\u{2019}s type\u{2026}",
         template: "ALTER TABLE {qualified} ALTER COLUMN {column} TYPE {type};",
         asks: ASK_RETYPE,
+        scope: DdlScope::Column,
     },
     SQL_DDL_COMMON[3],
     SQL_DDL_COMMON[4],
+    SQL_DDL_COMMON[5],
+    SQL_DDL_COMMON[6],
 ];
 
 /// The dialects that write `MODIFY COLUMN c t`: mysql, mariadb, clickhouse.
@@ -583,9 +758,12 @@ pub const SQL_DDL_MODIFY: &[DdlOp] = &[
         label: "Change this column\u{2019}s type\u{2026}",
         template: "ALTER TABLE {qualified} MODIFY COLUMN {column} {type};",
         asks: ASK_RETYPE,
+        scope: DdlScope::Column,
     },
     SQL_DDL_COMMON[3],
     SQL_DDL_COMMON[4],
+    SQL_DDL_COMMON[5],
+    SQL_DDL_COMMON[6],
 ];
 
 /// One live view of a server, offered by name.
@@ -1268,7 +1446,7 @@ impl Serialize for Column {
 /// It must come from the COLUMNS and not from the primary INDEX, because the two disagree — sqlite makes no
 /// index at all for `id INTEGER PRIMARY KEY` (that column is the rowid alias), so an index-derived key calls
 /// an obviously-keyed table unaddressable.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct TableColumn {
     pub name: String,
     #[serde(rename = "type")]
@@ -1286,8 +1464,36 @@ pub struct TableColumn {
     /// `None` where there is no reference, and also where the driver has no
     /// way to ask — a key/value store has no constraints, and saying nothing
     /// is the honest answer rather than saying no.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub references: Option<Ref>,
+}
+
+/// Written by hand for the same reason `Column`'s is: `kind` goes out beside the
+/// type without eighteen drivers each having a chance to disagree about what
+/// `int8` is.
+///
+/// A client building a form over an object's columns needs to know whether a
+/// column takes a number, a word or a true/false — and `INTEGER`, `int8`,
+/// `Int64` and `NUMBER(38,0)` are one answer written four ways. The result
+/// columns have carried `kind` since protocol 18; these are the columns a NEW
+/// row is typed into, which is exactly where guessing from the type name would
+/// send `"2"` to a column that wanted `2`.
+impl Serialize for TableColumn {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut o = s.serialize_struct("TableColumn", if self.references.is_some() { 5 } else { 4 })?;
+        o.serialize_field("name", &self.name)?;
+        o.serialize_field("type", &self.type_name)?;
+        o.serialize_field("kind", kind_of(&self.type_name))?;
+        o.serialize_field("primary", &self.primary)?;
+        // A column that points nowhere says nothing rather than saying null:
+        // the field is absent, as it was when the derive skipped it.
+        match &self.references {
+            Some(r) => o.serialize_field("references", r)?,
+            None => o.skip_field("references")?,
+        }
+        o.end()
+    }
 }
 
 /// Where a foreign key points.
@@ -1355,7 +1561,7 @@ pub struct Metric {
     pub value: String,
 }
 
-/// A change to ONE row, named by its identifying key.
+/// A write of ONE row: adding it, changing it, or removing it.
 ///
 /// The client sends values, never SQL. The driver builds the statement in its
 /// own dialect and binds every value as a parameter, which is why there is no
@@ -1365,14 +1571,52 @@ pub struct RowPlan {
     pub obj: ObjRef,
     /// The identifying columns and their values. The engine checks this covers
     /// EXACTLY the object's key — not a subset, not a guess from the other
-    /// columns' values.
+    /// columns' values. EMPTY for an insert, which addresses nothing.
+    #[serde(default)]
     pub key: Vec<(String, serde_json::Value)>,
-    /// The columns to change. Empty with `delete` false is nothing to do.
+    /// The columns to change — or, for an insert, the whole of the new row.
+    /// Empty with nothing else asked for is nothing to do.
     #[serde(default)]
     pub set: Vec<(String, serde_json::Value)>,
     /// Remove the row instead of changing it.
     #[serde(default)]
     pub delete: bool,
+    /// ADD a row rather than change one.
+    ///
+    /// `set` is then the new row and `key` is empty, because there is no row
+    /// yet to address — which is also why the one rule that makes an edit safe
+    /// (the key must be exactly the object's key) is not the rule here: an
+    /// insert cannot hit the wrong row, it can only fail to be a row the table
+    /// accepts, and the server is what says so.
+    #[serde(default)]
+    pub insert: bool,
+}
+
+/// Which of the three things a row write does.
+///
+/// Read through `RowPlan::mode` and never off the flags themselves, so a plan
+/// asking for two of them at once is refused in ONE place instead of being
+/// decided differently by each of sixteen drivers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowMode {
+    Insert,
+    Update,
+    Delete,
+}
+
+impl RowPlan {
+    /// What this plan asks for, or why it asks for nothing coherent.
+    pub fn mode(&self) -> anyhow::Result<RowMode> {
+        match (self.insert, self.delete) {
+            (false, false) => Ok(RowMode::Update),
+            (true, false) => Ok(RowMode::Insert),
+            (false, true) => Ok(RowMode::Delete),
+            (true, true) => anyhow::bail!(
+                "a row write adds a row, changes one or removes one \u{2014} not two of those at \
+                 once, and there is no reading of \"insert and delete\" that is safe to guess at"
+            ),
+        }
+    }
 }
 
 /// What a row write did.
@@ -1746,16 +1990,74 @@ mod tests {
                 for a in d.asks {
                     assert!(!a.key.is_empty(), "{}: {} has an ask with no key", m.kind, d.op);
                     assert!(!a.label.is_empty(), "{}: {}.{} has no label", m.kind, d.op, a.key);
-                    // An ask nothing uses is a box somebody fills in for
-                    // nothing, which is as bad as a hole nobody fills.
+                    // The name of a NEW object fills `{qualified}`, which is
+                    // why `creates` is declared: there is no table to name it
+                    // after. Every other ask fills a hole of its own, and an
+                    // ask nothing uses is a box somebody fills in for
+                    // nothing — as bad as a hole nobody fills.
+                    let names_it = d.scope == DdlScope::New && a.key == "name";
                     assert!(
-                        d.template.contains(&format!("{{{}}}", a.key)),
+                        names_it || d.template.contains(&format!("{{{}}}", a.key)),
                         "{}: {} asks for {} and its template has no place for it",
                         m.kind,
                         d.op,
                         a.key
                     );
                     rest = rest.replace(&format!("{{{}}}", a.key), "");
+                    // A REPEATING GROUP has a template of its own, and the
+                    // same two faults are possible in it one level down.
+                    if let AskKind::Rows { row } = a.kind {
+                        assert!(!row.join.is_empty(), "{}: {}.{} joins rows with nothing", m.kind, d.op, a.key);
+                        assert!(!row.asks.is_empty(), "{}: {}.{} is a row that asks nothing", m.kind, d.op, a.key);
+                        let mut row_rest = row.template.to_string();
+                        for ra in row.asks {
+                            assert!(
+                                row.template.contains(&format!("{{{}}}", ra.key)),
+                                "{}: {}.{} asks a row for {} and the row has no place for it",
+                                m.kind,
+                                d.op,
+                                a.key,
+                                ra.key
+                            );
+                            row_rest = row_rest.replace(&format!("{{{}}}", ra.key), "");
+                        }
+                        assert!(
+                            !row_rest.contains('{'),
+                            "{}: {}.{} has a row placeholder nothing fills: {:?}",
+                            m.kind,
+                            d.op,
+                            a.key,
+                            row.template
+                        );
+                    }
+                    // A FLAG says both its words, and the one for ON cannot
+                    // be empty: a flag that contributes nothing when it is on
+                    // is a tick with no effect.
+                    if let AskKind::Flag { on, .. } = a.kind {
+                        assert!(!on.is_empty(), "{}: {}.{} is a flag that says nothing", m.kind, d.op, a.key);
+                    }
+                }
+                // A new object is named by an ask: without one there is
+                // nothing for `{qualified}` to be.
+                if d.scope == DdlScope::New {
+                    assert!(
+                        d.asks.iter().any(|a| a.key == "name"),
+                        "{}: {} creates an object and never asks its name",
+                        m.kind,
+                        d.op
+                    );
+                }
+                // An op done TO the object asks nothing: what it is done to
+                // is what was clicked, and a box on such a menu item would be
+                // a question with one possible answer.
+                if d.scope == DdlScope::Object {
+                    assert!(
+                        d.asks.is_empty(),
+                        "{}: {} is done to the object and still asks {:?}",
+                        m.kind,
+                        d.op,
+                        d.asks.iter().map(|a| a.key).collect::<Vec<_>>()
+                    );
                 }
                 // A LEFTOVER `{word}`, not a leftover `{`: a command
                 // document is made of braces and they are its syntax, while

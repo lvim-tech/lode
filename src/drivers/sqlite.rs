@@ -53,6 +53,7 @@ const META: DriverMeta = DriverMeta {
     hint: "SELECT * FROM table LIMIT 100",
     browse: "SELECT {columns} FROM {qualified} {clauses} LIMIT {limit};",
     browse_by_kind: &[],
+    count: "SELECT COUNT(*) AS n FROM {qualified};",
     query_form: &[],
     query_template: "",
     browse_form: crate::spec::SQL_BROWSE_FORM,
@@ -81,18 +82,21 @@ const SQLITE_DDL_OPS: &[crate::spec::DdlOp] = &[
         label: "Add a column\u{2026}",
         template: "ALTER TABLE {qualified} ADD COLUMN {column} {type};",
         asks: crate::spec::ASK_NEW_COLUMN,
+        scope: crate::spec::DdlScope::Column,
     },
     crate::spec::DdlOp {
         op: "rename_column",
         label: "Rename this column\u{2026}",
         template: "ALTER TABLE {qualified} RENAME COLUMN {column} TO {to};",
         asks: crate::spec::ASK_RENAME,
+        scope: crate::spec::DdlScope::Column,
     },
     crate::spec::DdlOp {
         op: "drop_column",
         label: "Drop this column",
         template: "ALTER TABLE {qualified} DROP COLUMN {column};",
         asks: crate::spec::ASK_COLUMN,
+        scope: crate::spec::DdlScope::Column,
     },
     // NO `alter_type`. SQLite has no statement for it: changing a column's
     // type means building a new table, copying the rows and swapping the
@@ -104,13 +108,18 @@ const SQLITE_DDL_OPS: &[crate::spec::DdlOp] = &[
         label: "Index these columns\u{2026}",
         template: "CREATE {unique} INDEX {index} ON {qualified} ({columns});",
         asks: crate::spec::ASK_UNIQUE_INDEX,
+        scope: crate::spec::DdlScope::Column,
     },
     crate::spec::DdlOp {
         op: "drop_index",
         label: "Drop this index",
         template: "DROP INDEX {index};",
         asks: crate::spec::ASK_DROP_INDEX,
+        scope: crate::spec::DdlScope::Index,
     },
+    // The one opened on a SCHEMA rather than on a table that exists.
+    crate::spec::SQL_DDL_COMMON[5],
+    crate::spec::SQL_DDL_COMMON[6],
 ];
 
 /// The SQLite driver.
@@ -194,9 +203,9 @@ fn display(v: &Value) -> String {
 /// while fourteen others could not. The BINDS stay sqlite's own: it is
 /// typed by affinity, so a number that arrived as a number goes out as one
 /// rather than as text for the column to re-read.
-fn row_statement(plan: &RowPlan) -> (String, Vec<SqlValue>) {
-    let (stmt, values) = super::rowsql::row_statement(plan, super::rowsql::ANSI);
-    (stmt, values.iter().map(bind).collect())
+fn row_statement(plan: &RowPlan) -> anyhow::Result<(String, Vec<SqlValue>)> {
+    let (stmt, values) = super::rowsql::row_statement(plan, super::rowsql::ANSI)?;
+    Ok((stmt, values.iter().map(bind).collect()))
 }
 
 fn bind(v: &Value) -> SqlValue {
@@ -486,11 +495,12 @@ impl Connection for SqliteConnection {
     }
 
     async fn plan_row(&mut self, plan: &RowPlan) -> anyhow::Result<String> {
-        Ok(row_statement(plan).0)
+        Ok(row_statement(plan)?.0)
     }
 
     async fn write_row(&mut self, plan: &RowPlan) -> anyhow::Result<RowOutcome> {
-        let (statement, binds) = row_statement(plan);
+        let mode = plan.mode()?;
+        let (statement, binds) = row_statement(plan)?;
         let arc = self.conn.clone();
         let sql = statement.clone();
         let affected = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
@@ -506,9 +516,7 @@ impl Connection for SqliteConnection {
                 // Dropping `tx` rolls it back. Say what happened and leave the
                 // table as it was: a write that hit three rows is not a write
                 // that succeeded with a surprising number.
-                anyhow::bail!(
-                    "that key matched {n} row(s), not one \u{2014} nothing was written"
-                );
+                return Err(super::rowsql::wrong_count(mode, n as u64));
             }
             tx.commit().map_err(|e| anyhow::anyhow!("{e}"))?;
             Ok(n as u64)

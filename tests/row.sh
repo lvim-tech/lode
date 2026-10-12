@@ -14,6 +14,16 @@
 #   a driver that does not claim `edit`             refused
 #   a value that looks like SQL                     stored as a VALUE
 #
+# And the other half of writing a row — ADDING one:
+#
+#   an insert that carries a key                    refused
+#   an insert and a delete at once                  refused
+#   no `confirm`                                    shows the INSERT, adds NOTHING
+#   a confirmed insert                              exactly one row, read back
+#   a key that is already taken                     refused BY THE TABLE, nothing added
+#   a column named twice                            refused
+#   a table with no key                             added anyway: nothing to address
+#
 # Every driver that CAN keep the promise now makes it, so the "cannot" case is
 # checked where it still is one — ClickHouse, whose UPDATE is an asynchronous
 # mutation that reports no count — and duckdb, which used to stand in for it,
@@ -104,6 +114,7 @@ rows_of() { sqlite3 "$DB" "$1"; }
 send '{"jsonrpc":"2.0","id":1,"method":"rpc.hello"}'
 HELLO=$(await '.id == 1')
 check "protocol carries row.write" "$(printf '%s' "$HELLO" | jq '.result.proto >= 5')" "true"
+check "and adding a row" "$(printf '%s' "$HELLO" | jq '.result.proto >= 27')" "true"
 check "sqlite claims edit" \
     "$(printf '%s' "$HELLO" | jq '[.result.drivers[] | select(.kind=="sqlite")][0].caps.edit')" "true"
 check "duckdb claims edit" \
@@ -177,6 +188,71 @@ check "delete: one row" "$(printf '%s' "$L" | jq '.result.affected')" "1"
 check "delete: two left" "$(rows_of "SELECT count(*) FROM people")" "2"
 check "delete: the right one went" "$(rows_of "SELECT count(*) FROM people WHERE id=3")" "0"
 
+# ── adding a row ─────────────────────────────────────────────────────────────
+# The same door as the edit, minus the rule that is about hitting the right
+# row. What it must NOT allow is an insert dressed as an edit.
+send "{\"jsonrpc\":\"2.0\",\"id\":70,\"method\":\"row.write\",\"params\":{\"conn_id\":$CID,\"obj\":{\"name\":\"people\",\"schema\":\"main\"},\"key\":[[\"id\",9]],\"set\":[[\"name\",\"Edsger\"]],\"insert\":true,\"confirm\":true}}"
+L=$(await '.id == 70')
+mentions "insert with a key, refused" "$L" "not addressed by a key"
+check "nothing was added" "$(rows_of "SELECT count(*) FROM people")" "2"
+
+send "{\"jsonrpc\":\"2.0\",\"id\":71,\"method\":\"row.write\",\"params\":{\"conn_id\":$CID,\"obj\":{\"name\":\"people\",\"schema\":\"main\"},\"set\":[[\"name\",\"Edsger\"]],\"insert\":true,\"delete\":true,\"confirm\":true}}"
+L=$(await '.id == 71')
+mentions "insert and delete at once, refused" "$L" "not two of those"
+
+send "{\"jsonrpc\":\"2.0\",\"id\":72,\"method\":\"row.write\",\"params\":{\"conn_id\":$CID,\"obj\":{\"name\":\"people\",\"schema\":\"main\"},\"set\":[],\"insert\":true,\"confirm\":true}}"
+L=$(await '.id == 72')
+mentions "an empty new row, refused" "$L" "nothing to insert"
+
+send "{\"jsonrpc\":\"2.0\",\"id\":73,\"method\":\"row.write\",\"params\":{\"conn_id\":$CID,\"obj\":{\"name\":\"people\",\"schema\":\"main\"},\"set\":[[\"name\",\"a\"],[\"name\",\"b\"]],\"insert\":true,\"confirm\":true}}"
+L=$(await '.id == 73')
+mentions "a column given twice, refused" "$L" "given twice"
+
+# Unconfirmed: the INSERT is shown and nothing happens.
+send "{\"jsonrpc\":\"2.0\",\"id\":74,\"method\":\"row.write\",\"params\":{\"conn_id\":$CID,\"obj\":{\"name\":\"people\",\"schema\":\"main\"},\"set\":[[\"id\",9],[\"name\",\"Edsger\"],[\"note\",\"new\"]],\"insert\":true}}"
+L=$(await '.id == 74')
+check "insert unconfirmed: applied false" "$(printf '%s' "$L" | jq '.result.applied')" "false"
+check "insert unconfirmed: shows the INSERT" \
+    "$(printf '%s' "$L" | jq -r '.result.statement | test("^INSERT INTO .*\\(.*\\) VALUES \\(")')" "true"
+check "insert unconfirmed: names its columns" \
+    "$(printf '%s' "$L" | jq -r '.result.statement | test("\"id\", \"name\", \"note\"")')" "true"
+check "insert unconfirmed: added NOTHING" "$(rows_of "SELECT count(*) FROM people")" "2"
+
+# Confirmed.
+send "{\"jsonrpc\":\"2.0\",\"id\":75,\"method\":\"row.write\",\"params\":{\"conn_id\":$CID,\"obj\":{\"name\":\"people\",\"schema\":\"main\"},\"set\":[[\"id\",9],[\"name\",\"Edsger\"],[\"note\",\"new\"]],\"insert\":true,\"confirm\":true}}"
+L=$(await '.id == 75')
+check "insert: one row" "$(printf '%s' "$L" | jq '.result.affected')" "1"
+check "insert: it is there" "$(rows_of "SELECT name FROM people WHERE id=9")" "Edsger"
+check "insert: three people now" "$(rows_of "SELECT count(*) FROM people")" "3"
+
+# The key that is now taken. The TABLE refuses this, which is the point: the
+# engine does not need to know what a unique constraint is.
+send "{\"jsonrpc\":\"2.0\",\"id\":76,\"method\":\"row.write\",\"params\":{\"conn_id\":$CID,\"obj\":{\"name\":\"people\",\"schema\":\"main\"},\"set\":[[\"id\",9],[\"name\",\"twice\"]],\"insert\":true,\"confirm\":true}}"
+L=$(await '.id == 76')
+check "a taken key is refused" "$(printf '%s' "$L" | jq '.ok')" "false"
+check "and nothing was added" "$(rows_of "SELECT count(*) FROM people")" "3"
+check "and the row that was there is untouched" "$(rows_of "SELECT name FROM people WHERE id=9")" "Edsger"
+
+# A column left out takes its DEFAULT, which is the whole reason the column
+# list is written out rather than `VALUES (…)` positionally.
+send "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"row.write\",\"params\":{\"conn_id\":$CID,\"obj\":{\"name\":\"people\",\"schema\":\"main\"},\"set\":[[\"id\",10],[\"name\",\"Barbara\"]],\"insert\":true,\"confirm\":true}}"
+await '.id == 77' >/dev/null
+check "a column left out is left out" "$(rows_of "SELECT count(*) FROM people WHERE id=10 AND note IS NULL")" "1"
+
+# A table with NO KEY cannot have a row edited — and can have one added: there
+# is nothing to address, and an insert addresses nothing.
+send "{\"jsonrpc\":\"2.0\",\"id\":78,\"method\":\"row.write\",\"params\":{\"conn_id\":$CID,\"obj\":{\"name\":\"loose\",\"schema\":\"main\"},\"set\":[[\"a\",\"new\"],[\"b\",\"row\"]],\"insert\":true,\"confirm\":true}}"
+L=$(await '.id == 78')
+check "a keyless table takes a new row" "$(printf '%s' "$L" | jq '.result.affected')" "1"
+check "and it is in there" "$(rows_of "SELECT count(*) FROM loose WHERE a='new'")" "1"
+
+# A value that looks like SQL, on the way IN this time.
+send "$(jq -nc --argjson c "$CID" --arg v "$INJECT" '{jsonrpc:"2.0",id:79,method:"row.write",params:{conn_id:$c,obj:{name:"people",schema:"main"},set:[["id",11],["name","Alonzo"],["note",$v]],insert:true,confirm:true}}')"
+L=$(await '.id == 79')
+check "insert injection: applied as a value" "$(printf '%s' "$L" | jq '.result.applied')" "true"
+check "insert injection: the table is still there" "$(rows_of "SELECT count(*) FROM people WHERE id=11")" "1"
+check "insert injection: stored verbatim" "$(rows_of "SELECT note FROM people WHERE id=11")" "$INJECT"
+
 # ── a second engine, which also edits now ────────────────────────────────────
 # The same request against another driver, to prove the row write is the
 # ENGINE's rule and not one driver's: duckdb writes it with its own quoting,
@@ -197,6 +273,19 @@ if [ -n "$DID" ]; then
     send "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"row.write\",\"params\":{\"conn_id\":$DID,\"obj\":{\"name\":\"people\"},\"key\":[[\"id\",1]],\"set\":[[\"id\",7]],\"confirm\":true}}"
     L=$(await '.id == 23')
     mentions "duckdb: moving the key is refused" "$L" "part of the key"
+    # And adding one, in duckdb's own spelling and its own transaction.
+    send "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"row.write\",\"params\":{\"conn_id\":$DID,\"obj\":{\"name\":\"people\"},\"set\":[[\"id\",3],[\"name\",\"Edsger\"]],\"insert\":true,\"confirm\":true}}"
+    L=$(await '.id == 24')
+    check "duckdb: one row added" "$(printf '%s' "$L" | jq '.result.affected')" "1"
+    send "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"query.execute\",\"params\":{\"conn_id\":$DID,\"statement\":\"SELECT count(*) FROM people WHERE name='Edsger'\"}}"
+    DCALL=$(await '.id == 25' | jq '.result.call_id')
+    sleep 0.5
+    send "{\"jsonrpc\":\"2.0\",\"id\":26,\"method\":\"query.page\",\"params\":{\"call_id\":$DCALL,\"offset\":0,\"limit\":5}}"
+    check "duckdb: and the database agrees" \
+        "$(await '.id == 26' | jq -r '.result.rows[0][0] | tostring')" "1"
+    send "{\"jsonrpc\":\"2.0\",\"id\":27,\"method\":\"row.write\",\"params\":{\"conn_id\":$DID,\"obj\":{\"name\":\"people\"},\"set\":[[\"id\",3],[\"name\",\"again\"]],\"insert\":true,\"confirm\":true}}"
+    L=$(await '.id == 27')
+    check "duckdb: a taken key is refused" "$(printf '%s' "$L" | jq '.ok')" "false"
 else
     printf '     %-42s %s\n' "duckdb not built in" "skipped"
 fi

@@ -51,6 +51,9 @@ const META: DriverMeta = DriverMeta {
     hint: "groups",
     browse: "tail {name}",
     browse_by_kind: &[("group", "tail {name}")],
+    // A log stream has no total: it is still being written to while you read
+    // it, and a number that was true a second ago reads as one that is.
+    count: "",
     query_form: &[],
     query_template: "",
     browse_form: &[],

@@ -92,8 +92,23 @@ impl Render for Tip {
                     .child(key.clone()),
             );
         }
-        // A tip is never the thing being pointed at: it must not swallow the
-        // click that was on its way to the button underneath.
-        div().occlude().child(row).min_w(px(0.0))
+        // OUT FROM UNDER THE POINTER.
+        //
+        // gpui puts a tooltip's top-left corner one pixel from the mouse, so
+        // the card lands ON the thing it describes: hovering an icon to find
+        // out what it is covered the icon, and hovering a cut-off value
+        // covered the first words of it. The pointer itself is drawn below
+        // and right of that corner, so the fix is to leave room for it —
+        // transparent margin, which is part of what gpui measures and
+        // therefore part of what it keeps inside the window when it flips the
+        // card near an edge.
+        //
+        // In the type scale, so it is the same gap at every size.
+        div()
+            .occlude()
+            .min_w(px(0.0))
+            .mt(px(ms.base() * 1.2))
+            .ml(px(ms.base() * 0.6))
+            .child(row)
     }
 }

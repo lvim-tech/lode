@@ -78,7 +78,10 @@ const SNOWFLAKE_DDL_OPS: &[crate::spec::DdlOp] = &[
         label: "Change this column\u{2019}s type\u{2026}",
         template: "ALTER TABLE {qualified} ALTER COLUMN {column} SET DATA TYPE {type};",
         asks: crate::spec::ASK_RETYPE,
+        scope: crate::spec::DdlScope::Column,
     },
+    crate::spec::SQL_DDL_COMMON[5],
+    crate::spec::SQL_DDL_COMMON[6],
 ];
 
 const META: DriverMeta = DriverMeta {
@@ -109,6 +112,7 @@ const META: DriverMeta = DriverMeta {
     hint: "SELECT * FROM table LIMIT 100",
     browse: "SELECT {columns} FROM {qualified} {clauses} LIMIT {limit};",
     browse_by_kind: &[],
+    count: "SELECT COUNT(*) AS n FROM {qualified};",
     query_form: &[],
     query_template: "",
     browse_form: crate::spec::SQL_BROWSE_FORM,

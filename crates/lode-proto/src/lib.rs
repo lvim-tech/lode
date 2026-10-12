@@ -98,6 +98,11 @@ pub struct DriverMeta {
     /// Per-node-kind overrides of `browse`.
     #[serde(default)]
     pub browse_by_kind: Vec<(String, String)>,
+    /// How to count what one object holds — ONE row whose first number is the
+    /// total. Empty where this engine has no cheap count, and absent on an
+    /// engine older than protocol 28.
+    #[serde(default)]
+    pub count: String,
     /// The inputs of a structured query bar. EMPTY means this engine is typed
     /// as free text.
     #[serde(default)]
@@ -156,10 +161,28 @@ pub struct DdlOp {
     /// it used to.
     #[serde(default)]
     pub asks: Vec<DdlAsk>,
+    /// WHAT this is done to, and so which menu it belongs in. An older
+    /// engine says nothing and everything it declares is a column change,
+    /// which is what everything it declared was.
+    #[serde(default)]
+    pub scope: DdlScope,
+}
+
+/// What a schema change is done to — see the engine's `spec::DdlScope`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DdlScope {
+    #[default]
+    Column,
+    Index,
+    /// The table or collection itself.
+    Object,
+    /// Something that does not exist yet.
+    New,
 }
 
 /// One hole in a `DdlOp`'s template — see the engine's `spec::DdlAsk`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct DdlAsk {
     pub key: String,
     pub label: String,
@@ -168,7 +191,16 @@ pub struct DdlAsk {
     pub suggest: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+/// One row of a repeating group — see the engine's `spec::DdlRow`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct DdlRow {
+    pub template: String,
+    #[serde(default)]
+    pub asks: Vec<DdlAsk>,
+    pub join: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AskKind {
     Text,
@@ -176,7 +208,17 @@ pub enum AskKind {
     Column,
     Columns,
     Index,
-    Flag,
+    /// On or off, and the words the TEMPLATE gets for each — the engine's,
+    /// because `NOT NULL` is not something to work out from a key called
+    /// `null`, and a command document wants `true` where SQL wants a word.
+    Flag {
+        on: String,
+        off: String,
+    },
+    /// A repeating group, written with a row template of its own.
+    Rows {
+        row: Box<DdlRow>,
+    },
 }
 
 /// One type this dialect's columns can be declared with.
@@ -373,6 +415,37 @@ pub fn render_browse(
 /// `None` when this driver has no such operation — which is how a key/value
 /// store answers "add a column" and how SQL Server would answer an operation
 /// it has no spelling for. A client draws nothing rather than a statement it
+/// ONE ROW of a repeating group, written with the row's own template.
+///
+/// The same rule as `render_ddl`, one level down: the row's template is the
+/// DRIVER's, the values are what somebody typed into that row, and the client
+/// decides nothing about the spelling. A row whose name is empty is nothing —
+/// not a column called `""` — so it is left out, which is what makes an empty
+/// last row in a form harmless.
+pub fn render_ddl_row(row: &DdlRow, values: &[(String, String)]) -> Option<String> {
+    if values
+        .iter()
+        .find(|(k, _)| k == "name")
+        .is_none_or(|(_, v)| v.trim().is_empty())
+    {
+        return None;
+    }
+    let mut out = row.template.clone();
+    for (key, value) in values {
+        out = out.replace(&format!("{{{key}}}"), value);
+    }
+    Some(collapse_spaces(&out))
+}
+
+/// Every row of a repeating group, joined the way the driver said to join
+/// them — the value its `{columns}` hole then takes.
+pub fn render_ddl_rows(row: &DdlRow, rows: &[Vec<(String, String)>]) -> String {
+    rows.iter()
+        .filter_map(|r| render_ddl_row(row, r))
+        .collect::<Vec<_>>()
+        .join(&row.join)
+}
+
 /// made up.
 pub fn render_ddl(
     meta: &DriverMeta,
@@ -557,6 +630,11 @@ pub struct TableColumn {
     pub name: String,
     #[serde(rename = "type", default)]
     pub type_name: String,
+    /// What this column's values ARE, in the engine's eight words rather than
+    /// in this driver's vocabulary (`proto >= 28`); `unknown` where the driver
+    /// declares no type. What a form for a NEW row is typed by.
+    #[serde(default)]
+    pub kind: String,
     /// Part of the identifying key. A row can be addressed exactly only by
     /// these, and only when there is at least one.
     #[serde(default)]
@@ -920,6 +998,12 @@ pub struct QueryState {
     pub error: Option<String>,
     #[serde(default)]
     pub affected: Option<u64>,
+    /// The statement changed the SHAPE of the database, so a tree read before
+    /// it is now out of date. The engine's answer, because which commands do
+    /// that is the dialect's business: `{"create": …}` makes a collection and
+    /// `{"find": …}` does not, and no client should be reading verbs to tell.
+    #[serde(default)]
+    pub schema_changed: bool,
 }
 
 // ── the engine process ─────────────────────────────────────────────────────────
@@ -1380,6 +1464,82 @@ mod tests {
 
     fn meta_from(json: Value) -> DriverMeta {
         serde_json::from_value(json).unwrap()
+    }
+
+    /// A NEW TABLE is written from two templates, both the driver's: the
+    /// statement's and the one a column is written with.
+    ///
+    /// The flags are the point. A client that worked their words out from
+    /// their keys would write `NULL` where `NOT NULL` was meant, and `KEY`
+    /// for a primary key — so the words come over the wire and this proves
+    /// they are used as given, on and off.
+    #[test]
+    fn a_new_table_is_written_from_the_dialects_own_column() {
+        let row = DdlRow {
+            template: "{name} {type}{null}{key}".into(),
+            join: ", ".into(),
+            asks: vec![
+                DdlAsk { key: "name".into(), label: "Name".into(), kind: AskKind::Text, suggest: String::new() },
+                DdlAsk { key: "type".into(), label: "Type".into(), kind: AskKind::Type, suggest: String::new() },
+                DdlAsk {
+                    key: "null".into(),
+                    label: "Not null".into(),
+                    kind: AskKind::Flag { on: " NOT NULL".into(), off: String::new() },
+                    suggest: String::new(),
+                },
+                DdlAsk {
+                    key: "key".into(),
+                    label: "Key".into(),
+                    kind: AskKind::Flag { on: " PRIMARY KEY".into(), off: String::new() },
+                    suggest: String::new(),
+                },
+            ],
+        };
+        let rows = vec![
+            vec![
+                ("name".into(), "id".into()),
+                ("type".into(), "integer".into()),
+                ("null".into(), String::new()),
+                ("key".into(), " PRIMARY KEY".into()),
+            ],
+            vec![
+                ("name".into(), "email".into()),
+                ("type".into(), "text".into()),
+                ("null".into(), " NOT NULL".into()),
+                ("key".into(), String::new()),
+            ],
+            // The empty last row of a form is not a column called "".
+            vec![
+                ("name".into(), "   ".into()),
+                ("type".into(), String::new()),
+                ("null".into(), String::new()),
+                ("key".into(), String::new()),
+            ],
+        ];
+        let columns = render_ddl_rows(&row, &rows);
+        assert_eq!(columns, "id integer PRIMARY KEY, email text NOT NULL");
+
+        let pg = meta_from(json!({
+            "kind": "postgres", "display": "PostgreSQL",
+            "ddl_ops": [
+                { "op": "create_table", "label": "", "asks": [], "creates": true,
+                  "template": "CREATE TABLE {qualified} ({columns});" }
+            ]
+        }));
+        // `{qualified}` is the NAME SOMEBODY TYPED, because the table is not
+        // there yet — which is what `creates` says.
+        assert_eq!(
+            render_ddl(&pg, "create_table", "people", Some("public"), &[
+                ("name".into(), "people".into()),
+                ("columns".into(), columns.clone()),
+            ]),
+            Some("CREATE TABLE public.people (id integer PRIMARY KEY, email text NOT NULL);".into())
+        );
+        // And with no schema there is no stray dot.
+        assert_eq!(
+            render_ddl(&pg, "create_table", "people", None, &[("columns".into(), columns)]),
+            Some("CREATE TABLE people (id integer PRIMARY KEY, email text NOT NULL);".into())
+        );
     }
 
     /// A statement is built from what the DRIVER declared, and a flag that is
