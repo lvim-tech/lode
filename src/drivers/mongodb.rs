@@ -593,16 +593,32 @@ impl MongoConnection {
                 .get_i64("limit")
                 .ok()
                 .or_else(|| doc.get_i32("limit").ok().map(|i| i as i64));
-            // UP-FRONT total: count the matching documents (cheap, index-assisted) so the result counter
-            // reads `1–50 / N` instead of `?`. Capped by an explicit `limit`, since the result is capped too.
-            let total = handle
-                .count_documents(filter.clone())
-                .await
-                .ok()
-                .map(|n| match limit {
-                    Some(l) if l > 0 => (n as usize).min(l as usize),
-                    _ => n as usize,
-                });
+            // UP-FRONT total, so the result counter reads `1–50 / N` instead of `?` — but NOT at any price.
+            // `count_documents` is a real traversal: with no filter it walks the whole collection to say how
+            // many documents are in it, and over a tunnel that walk was the slowest thing in a browse (a
+            // find of 200 documents measured at 845 ms against a remote set). So the cheapest true answer
+            // each case allows:
+            //
+            //   * NO FILTER — `estimated_document_count`, which reads the collection's metadata and does not
+            //     look at a single document. It is an estimate only in the ways mongo itself documents (an
+            //     unclean shutdown, orphans on a sharded cluster); for a browse counter that is the right
+            //     trade, and it is what every other client shows.
+            //   * A FILTER WITH A LIMIT — count no further than the limit. The result is capped anyway, so
+            //     counting a million documents to display `200` is work nobody asked for.
+            //   * A FILTER WITHOUT ONE — the real count, which is what was asked for.
+            let cap = |n: u64| match limit {
+                Some(l) if l > 0 => (n as usize).min(l as usize),
+                _ => n as usize,
+            };
+            let total = if filter.is_empty() {
+                handle.estimated_document_count().await.ok().map(cap)
+            } else {
+                let counting = handle.count_documents(filter.clone());
+                match limit {
+                    Some(l) if l > 0 => counting.limit(l as u64).await.ok().map(cap),
+                    _ => counting.await.ok().map(cap),
+                }
+            };
             let mut f = handle.find(filter);
             if let Ok(sort) = doc.get_document("sort") {
                 f = f.sort(sort.clone());
