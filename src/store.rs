@@ -38,7 +38,7 @@ const DEFAULT_HISTORY_LIMIT: i64 = 200;
 /// Where the database lives, in probe order:
 ///   `$LODE_DATA_DIR`, `$XDG_DATA_HOME/lode`, `$HOME/.local/share/lode`.
 /// The directory is created on first open.
-fn data_dir() -> anyhow::Result<PathBuf> {
+pub(crate) fn data_dir() -> anyhow::Result<PathBuf> {
     if let Some(dir) = std::env::var_os("LODE_DATA_DIR") {
         return Ok(PathBuf::from(dir));
     }

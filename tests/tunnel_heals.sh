@@ -130,7 +130,7 @@ IN=$WORK/in
 OUT=$WORK/out
 mkfifo "$IN"
 : >"$OUT"
-LODE_DATA_DIR=$WORK/data "$BIN" <"$IN" >"$OUT" 2>"$WORK/err" &
+HOME=$WORK/home LODE_DATA_DIR=$WORK/data "$BIN" <"$IN" >"$OUT" 2>"$WORK/err" &
 ENGINE_PID=$!
 exec 3>"$IN"
 

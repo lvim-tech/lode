@@ -113,7 +113,7 @@ IN=$WORK/in
 OUT=$WORK/out
 mkfifo "$IN"
 : >"$OUT"
-LODE_DATA_DIR=$WORK/data "$BIN" <"$IN" >"$OUT" 2>"$WORK/err" &
+HOME=$WORK/home LODE_DATA_DIR=$WORK/data "$BIN" <"$IN" >"$OUT" 2>"$WORK/err" &
 ENGINE_PID=$!
 exec 3>"$IN"
 
@@ -212,6 +212,35 @@ report "its error" "$(printf '%s' "$TLS" | jq -r '.error' | cut -c1-110)"
 # the first version of this check fell into.
 check "tls failed on the LINK, not the spec" \
     "$(printf '%s' "$TLS" | jq -r '.error | test("missing|unknown field|invalid type|TIMED OUT") | not')" "true"
+
+# ── 5. the host key ──────────────────────────────────────────────────────────
+# The stages above were the first contact, so the key must now be on record.
+check "first contact recorded the host key" \
+    "$(grep -c "^\[127.0.0.1\]:$SSH_PORT " "$WORK/data/known_hosts" 2>/dev/null || true)" "1"
+check "the record is private" "$(stat -c %a "$WORK/data/known_hosts" 2>/dev/null)" "600"
+send "{\"id\":6,\"method\":\"conn.test\",\"params\":{\"stage\":\"tunnel\",\"spec\":$(spec "$DEAD_PORT")}}"
+check "the same server is accepted again" "$(await '.id == 6' | jq -r '.ok')" "true"
+
+# The same address answering with a DIFFERENT key is what interception looks like.
+kill "$SSHD_PID" 2>/dev/null || true
+wait "$SSHD_PID" 2>/dev/null || true
+ssh-keygen -q -t ed25519 -N "" -f "$WORK/otherkey"
+sed -i "s|^HostKey .*|HostKey $WORK/otherkey|" "$WORK/sshd_config"
+"$SSHD" -f "$WORK/sshd_config" -D -e >"$WORK/sshd2.log" 2>&1 &
+SSHD_PID=$!
+i=0
+while [ "$i" -lt 50 ]; do
+    ss -ltn 2>/dev/null | grep -q "127.0.0.1:$SSH_PORT" && break
+    sleep 0.1
+    i=$((i + 1))
+done
+BEFORE=$(cksum "$WORK/data/known_hosts" 2>/dev/null || true)
+send "{\"id\":7,\"method\":\"conn.test\",\"params\":{\"stage\":\"tunnel\",\"spec\":$(spec "$DEAD_PORT")}}"
+SWAPPED=$(await '.id == 7')
+check "a changed host key is refused" "$(printf '%s' "$SWAPPED" | jq -r '.ok')" "false"
+report "its error" "$(printf '%s' "$SWAPPED" | jq -r '.error' | cut -c1-110)"
+check "the refusal says why" "$(printf '%s' "$SWAPPED" | jq -r '.error | test("host key .*CHANGED")')" "true"
+check "the refusal did not overwrite the record" "$(cksum "$WORK/data/known_hosts" 2>/dev/null || true)" "$BEFORE"
 
 exec 3>&-
 sleep 0.5

@@ -319,6 +319,7 @@ impl ProxyGuard {
 
 #[cfg(feature = "tunnel")]
 mod tunnel {
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use russh::client::{self, Handler};
@@ -429,6 +430,10 @@ mod tunnel {
         proxy: Option<&ProxySpec>,
     ) -> anyhow::Result<client::Handle<ClientHandler>> {
         let config = Arc::new(client_config());
+        let handler = ClientHandler {
+            host: spec.host.clone(),
+            port: spec.port,
+        };
         // The SSH SERVER is dialled through the proxy too, when there is
         // one. A proxy that fronted the database but not the bastion would
         // be a proxy that is sometimes bypassed, and "sometimes bypassed"
@@ -443,13 +448,13 @@ mod tunnel {
                         p.kind.label()
                     )
                 })?;
-                client::connect_stream(config, stream, ClientHandler)
+                client::connect_stream(config, stream, handler)
                     .await
                     .map_err(|e| {
                         anyhow::anyhow!("ssh handshake with {}:{} failed: {e}", spec.host, spec.port)
                     })?
             }
-            None => client::connect(config, (spec.host.as_str(), spec.port), ClientHandler)
+            None => client::connect(config, (spec.host.as_str(), spec.port), handler)
                 .await
                 .map_err(|e| anyhow::anyhow!("ssh connect to {}:{} failed: {e}", spec.host, spec.port))?,
         };
@@ -632,16 +637,120 @@ mod tunnel {
         }
     }
 
-    /// The SSH client handler. Server-key acceptance is permissive for now (the
-    /// channel is still fully encrypted); strict known_hosts verification is a
-    /// follow-up (noted in findings.md).
-    pub struct ClientHandler;
+    /// What the known_hosts files say about a key a server has just offered.
+    #[derive(Debug, PartialEq)]
+    pub(super) enum HostKey {
+        Known,
+        /// Nothing is recorded for this host.
+        New,
+        /// A key of the same algorithm is recorded, and it is a different key.
+        Changed(PathBuf),
+        /// Only keys of other algorithms are recorded. Treating this as new would
+        /// let an attacker skip the check by offering a different algorithm.
+        OtherType(PathBuf),
+    }
+
+    /// Judge `key` against `files`, in order. A file that does not exist says nothing;
+    /// one that cannot be parsed is an error, because it may hold the entry that matters.
+    pub(super) fn judge_host_key(
+        host: &str,
+        port: u16,
+        key: &PublicKey,
+        files: &[PathBuf],
+    ) -> anyhow::Result<HostKey> {
+        let mut other = None;
+        for file in files {
+            let recorded = russh::keys::known_hosts::known_host_keys_path(host, port, file)
+                .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", file.display()))?;
+            for (_, r) in recorded {
+                if r.algorithm() != key.algorithm() {
+                    other.get_or_insert_with(|| file.clone());
+                } else if r == *key {
+                    return Ok(HostKey::Known);
+                } else {
+                    return Ok(HostKey::Changed(file.clone()));
+                }
+            }
+        }
+        Ok(other.map_or(HostKey::New, HostKey::OtherType))
+    }
+
+    /// Record a first-seen host in lode's own file, readable by this user only.
+    /// `~/.ssh/known_hosts` is the person's and is never written.
+    pub(super) fn learn_host_key(host: &str, port: u16, key: &PublicKey, file: &Path) -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        russh::keys::known_hosts::learn_known_hosts_path(host, port, key, file)
+            .map_err(|e| anyhow::anyhow!("cannot record the host key in {}: {e}", file.display()))?;
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| anyhow::anyhow!("cannot restrict {}: {e}", file.display()))
+    }
+
+    /// A failed SSH connect: the library's error, or a host key this engine refused.
+    /// The second carries its own sentence, so the person reads which host, which
+    /// file and what to do rather than a generic "unknown key".
+    #[derive(Debug)]
+    pub enum SshError {
+        Russh(russh::Error),
+        HostKey(String),
+    }
+
+    impl From<russh::Error> for SshError {
+        fn from(e: russh::Error) -> Self {
+            SshError::Russh(e)
+        }
+    }
+
+    impl std::fmt::Display for SshError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                SshError::Russh(e) => e.fmt(f),
+                SshError::HostKey(why) => f.write_str(why),
+            }
+        }
+    }
+
+    /// The SSH client handler: verifies the server's key against the known_hosts files.
+    pub struct ClientHandler {
+        host: String,
+        port: u16,
+    }
+
+    impl ClientHandler {
+        fn verify(&self, key: &PublicKey) -> anyhow::Result<()> {
+            let (host, port) = (self.host.as_str(), self.port);
+            let own = crate::store::data_dir()?.join("known_hosts");
+            let mut files = Vec::new();
+            if let Some(home) = std::env::var_os("HOME") {
+                files.push(PathBuf::from(home).join(".ssh/known_hosts"));
+            }
+            files.push(own.clone());
+            let fp = key.fingerprint(Default::default());
+            match judge_host_key(host, port, key, &files)? {
+                HostKey::Known => Ok(()),
+                HostKey::New => learn_host_key(host, port, key, &own),
+                HostKey::Changed(file) => Err(anyhow::anyhow!(
+                    "REFUSED: the SSH host key of {host}:{port} has CHANGED and is now {fp}. This can mean \
+                     someone is intercepting the connection. If the change is legitimate, remove the old \
+                     entry for this host from {}",
+                    file.display()
+                )),
+                HostKey::OtherType(file) => Err(anyhow::anyhow!(
+                    "REFUSED: {host}:{port} offered a {} host key ({fp}), and {} records only other key types \
+                     for it. Verify this key and add it to that file",
+                    key.algorithm(),
+                    file.display()
+                )),
+            }
+        }
+    }
 
     impl Handler for ClientHandler {
-        type Error = russh::Error;
+        type Error = SshError;
 
-        async fn check_server_key(&mut self, _server_public_key: &PublicKey) -> Result<bool, Self::Error> {
-            Ok(true)
+        async fn check_server_key(&mut self, server_public_key: &PublicKey) -> Result<bool, Self::Error> {
+            self.verify(server_public_key)
+                .map(|()| true)
+                .map_err(|e| SshError::HostKey(e.to_string()))
         }
     }
 }
@@ -719,6 +828,90 @@ mod tests {
         let c = tunnel::client_config();
         assert_eq!(c.keepalive_interval, Some(Duration::from_secs(20)));
         assert_eq!(c.keepalive_max, 3);
+    }
+
+    #[cfg(feature = "tunnel")]
+    mod host_key {
+        use super::super::tunnel::{judge_host_key, learn_host_key, HostKey};
+        use russh::keys::PublicKey;
+        use std::path::PathBuf;
+
+        const ED_A: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKUFjeVXK4Y2lDE1irx1ht0/yHf5XnRaEJTuSJL1abeS";
+        const ED_B: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBo8S47GNU4GU3MLLNM92rY0fIxgrFcQgu4sDhS0D+B2";
+        const ECDSA: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBC+1VVBIR/he1PRt2y6ODtJilpgyoUUZ1YYsDon0OQQpROfzaFMV/+14bUeAnkFP7b1iYgm0n+gGAlV5D492J7g=";
+
+        fn key(s: &str) -> PublicKey {
+            PublicKey::from_openssh(s).unwrap()
+        }
+
+        fn dir(name: &str) -> PathBuf {
+            let d = std::env::temp_dir().join(format!("lode-hostkey-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        }
+
+        #[test]
+        fn a_first_seen_host_is_new_and_then_known() {
+            let f = dir("new").join("known_hosts");
+            let files = [f.clone()];
+            let k = key(ED_A);
+            assert_eq!(judge_host_key("bastion", 2222, &k, &files).unwrap(), HostKey::New);
+            learn_host_key("bastion", 2222, &k, &f).unwrap();
+            assert_eq!(judge_host_key("bastion", 2222, &k, &files).unwrap(), HostKey::Known);
+            // A different port is a different host.
+            assert_eq!(judge_host_key("bastion", 22, &k, &files).unwrap(), HostKey::New);
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        #[test]
+        fn a_changed_key_is_not_accepted() {
+            let f = dir("changed").join("known_hosts");
+            learn_host_key("bastion", 22, &key(ED_A), &f).unwrap();
+            assert_eq!(
+                judge_host_key("bastion", 22, &key(ED_B), &[f.clone()]).unwrap(),
+                HostKey::Changed(f)
+            );
+        }
+
+        #[test]
+        fn another_algorithm_cannot_skip_the_check() {
+            let f = dir("other").join("known_hosts");
+            learn_host_key("bastion", 22, &key(ED_A), &f).unwrap();
+            assert_eq!(
+                judge_host_key("bastion", 22, &key(ECDSA), &[f.clone()]).unwrap(),
+                HostKey::OtherType(f)
+            );
+        }
+
+        #[test]
+        fn a_match_in_any_file_outranks_another_type_in_an_earlier_one() {
+            let d = dir("order");
+            let (mine, own) = (d.join("mine"), d.join("own"));
+            learn_host_key("bastion", 22, &key(ECDSA), &mine).unwrap();
+            learn_host_key("bastion", 22, &key(ED_A), &own).unwrap();
+            assert_eq!(judge_host_key("bastion", 22, &key(ED_A), &[mine, own]).unwrap(), HostKey::Known);
+        }
+
+        #[test]
+        fn a_conflict_in_the_earlier_file_wins() {
+            let d = dir("conflict");
+            let (mine, own) = (d.join("mine"), d.join("own"));
+            learn_host_key("bastion", 22, &key(ED_A), &mine).unwrap();
+            learn_host_key("bastion", 22, &key(ED_B), &own).unwrap();
+            assert_eq!(
+                judge_host_key("bastion", 22, &key(ED_B), &[mine.clone(), own]).unwrap(),
+                HostKey::Changed(mine)
+            );
+        }
+
+        #[test]
+        fn an_unreadable_entry_refuses_rather_than_passing() {
+            let f = dir("bad").join("known_hosts");
+            std::fs::write(&f, "bastion ssh-ed25519 not-base64!\n").unwrap();
+            assert!(judge_host_key("bastion", 22, &key(ED_A), &[f]).is_err());
+        }
     }
 
     #[tokio::test]
