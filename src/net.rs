@@ -105,6 +105,14 @@ impl NetContext {
             #[cfg(feature = "tunnel")]
             Some(spec) => {
                 let mut guard = self.established.lock().await;
+                // A cached forward whose SSH session has died is worse than none: its listener
+                // is still bound, so the driver is handed a port that accepts every connection
+                // and closes it mid-handshake. Ask before reusing it.
+                if let Some(g) = guard.as_ref() {
+                    if !g.is_alive().await {
+                        *guard = None;
+                    }
+                }
                 if guard.is_none() {
                     *guard = Some(tunnel::TunnelGuard::open(spec, self.proxy.as_ref(), host, port).await?);
                 }
@@ -158,6 +166,11 @@ impl NetContext {
             #[cfg(feature = "tunnel")]
             Some(spec) => {
                 let mut guard = self.established.lock().await;
+                if let Some(g) = guard.as_ref() {
+                    if !g.is_alive().await {
+                        *guard = None; // same rule as `resolve`: a dead session is not a tunnel
+                    }
+                }
                 if guard.is_none() {
                     *guard = Some(tunnel::TunnelGuard::open(spec, self.proxy.as_ref(), host, port).await?);
                 }
@@ -186,6 +199,27 @@ impl NetContext {
     /// end regardless of the driver's native TLS).
     pub fn tunneled(&self) -> bool {
         self.tunnel.is_some()
+    }
+
+    /// Why the last connection through this context's tunnel failed, if one did.
+    ///
+    /// The seam that lets a failed statement name the real fault. A driver dials a
+    /// loopback port and can only report what the socket did; the forward knows it
+    /// could not reach the far side at all, and that is the sentence worth reading.
+    /// `None` when there is no tunnel, or when the last connection through it worked.
+    pub async fn tunnel_fault(&self) -> Option<String> {
+        #[cfg(feature = "tunnel")]
+        {
+            let guard = self.established.lock().await;
+            match guard.as_ref() {
+                Some(g) => g.fault().await,
+                None => None,
+            }
+        }
+        #[cfg(not(feature = "tunnel"))]
+        {
+            None
+        }
     }
 
     /// Whether the address `resolve` hands back STANDS IN for the server: a
@@ -293,6 +327,22 @@ mod tunnel {
 
     use crate::spec::{ProxySpec, TunnelAuth, TunnelSpec};
 
+    /// The live SSH session, in a cell the bridge can REPLACE.
+    ///
+    /// A forward outlives any one session: a bastion drops an idle connection, a
+    /// laptop suspends, a NAT forgets the flow — and the listener stays bound
+    /// through all of it. Held directly, the session's death turned the local
+    /// port into something worse than a closed one: it accepted every connection
+    /// and dropped it mid-handshake, which a MongoDB client reports as
+    /// `tls handshake eof` and nothing in it names the tunnel. Held here, the
+    /// bridge rebuilds the session underneath the port that was handed out.
+    type Session = Arc<tokio::sync::Mutex<Arc<client::Handle<ClientHandler>>>>;
+
+    /// Why the last bridge attempt failed, when one did. The forwarding task is
+    /// detached, so without this the reason dies with it and the driver is left
+    /// to describe a socket that closed.
+    type Fault = Arc<tokio::sync::Mutex<Option<String>>>;
+
     /// A running SSH local-forward. Holds the SSH session + the accept task; on
     /// drop the task is aborted and the session closes.
     pub struct TunnelGuard {
@@ -302,7 +352,8 @@ mod tunnel {
         host: String,
         port: u16,
         task: tokio::task::JoinHandle<()>,
-        session: Arc<client::Handle<ClientHandler>>,
+        session: Session,
+        fault: Fault,
     }
 
     impl Drop for TunnelGuard {
@@ -324,8 +375,8 @@ mod tunnel {
         /// This deliberately does NOT go through the local listener. Connecting
         /// to that proves only that this process bound a socket.
         pub async fn probe(&self) -> anyhow::Result<()> {
-            let channel = self
-                .session
+            let session = self.session.lock().await.clone();
+            let channel = session
                 .channel_open_direct_tcpip(self.host.clone(), self.port as u32, "127.0.0.1", 0)
                 .await
                 .map_err(|e| {
@@ -339,6 +390,184 @@ mod tunnel {
             Ok(())
         }
 
+        /// Is the session this forward rides on still up?
+        ///
+        /// The question nothing used to ask. A guard whose session has gone is
+        /// worse than no guard at all — it hands out a port that accepts and
+        /// then drops every connection — so a cached one is asked before it is
+        /// reused, and rebuilt when the answer is no.
+        pub async fn is_alive(&self) -> bool {
+            !self.session.lock().await.is_closed()
+        }
+
+        /// Why the last connection through this forward failed, if one did.
+        /// Cleared by the next one that works.
+        pub async fn fault(&self) -> Option<String> {
+            self.fault.lock().await.clone()
+        }
+    }
+
+    /// The SSH client settings, with a KEEPALIVE: an idle tunnel must not die quietly.
+    /// With none, a bastion's idle timeout or a NAT that forgets the flow drops the
+    /// connection and the client never sends the byte that would have noticed. Three
+    /// missed keepalives end the session, which is what makes its death detectable.
+    pub(super) fn client_config() -> client::Config {
+        client::Config {
+            keepalive_interval: Some(std::time::Duration::from_secs(20)),
+            keepalive_max: 3,
+            ..client::Config::default()
+        }
+    }
+
+    /// Connect to the SSH server and authenticate — everything a session IS.
+    ///
+    /// A function rather than a stretch of `open`, because a session is not a
+    /// one-time event in the life of a forward: the bridge calls this again
+    /// whenever the far side has gone away.
+    async fn connect_session(
+        spec: &TunnelSpec,
+        proxy: Option<&ProxySpec>,
+    ) -> anyhow::Result<client::Handle<ClientHandler>> {
+        let config = Arc::new(client_config());
+        // The SSH SERVER is dialled through the proxy too, when there is
+        // one. A proxy that fronted the database but not the bastion would
+        // be a proxy that is sometimes bypassed, and "sometimes bypassed"
+        // is the one thing a network rule must never be.
+        let mut session = match proxy {
+            Some(p) => {
+                let stream = crate::proxy::dial(p, &spec.host, spec.port).await.map_err(|e| {
+                    anyhow::anyhow!(
+                        "reaching the SSH server {}:{} through the {} proxy failed: {e}",
+                        spec.host,
+                        spec.port,
+                        p.kind.label()
+                    )
+                })?;
+                client::connect_stream(config, stream, ClientHandler)
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("ssh handshake with {}:{} failed: {e}", spec.host, spec.port)
+                    })?
+            }
+            None => client::connect(config, (spec.host.as_str(), spec.port), ClientHandler)
+                .await
+                .map_err(|e| anyhow::anyhow!("ssh connect to {}:{} failed: {e}", spec.host, spec.port))?,
+        };
+
+        // Authenticate with the chosen method.
+        let authed = match &spec.auth {
+            TunnelAuth::Password { password } => {
+                let pw = password.resolve().await?;
+                // The resolved value is alive only here, so this is where a
+                // failure that quotes it can be cleaned. It dies at the end
+                // of this arm, as it always did.
+                crate::audit::scrubbing(
+                    &pw,
+                    session
+                        .authenticate_password(&spec.user, pw.clone())
+                        .await
+                        .map_err(|e| anyhow::anyhow!("ssh password auth failed: {e}")),
+                )?
+                .success()
+            }
+            TunnelAuth::Key { path, passphrase } => {
+                let pass = passphrase.resolve().await?;
+                let pass_opt = if pass.is_empty() { None } else { Some(pass.as_str()) };
+                // Both the passphrase and the path come out of this message.
+                // The path because the engine cannot tell a path from a
+                // passphrase typed where a path goes — which is the mistake
+                // that put a credential in somebody's audit log.
+                let key = crate::audit::scrubbing(
+                    &pass,
+                    russh::keys::load_secret_key(path, pass_opt)
+                        .map_err(|e| anyhow::anyhow!("cannot load ssh key '{path}': {e}")),
+                )?;
+                let with_hash = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), None);
+                session
+                    .authenticate_publickey(&spec.user, with_hash)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("ssh key auth failed: {e}"))?
+                    .success()
+            }
+            TunnelAuth::Agent => {
+                let mut agent = russh::keys::agent::client::AgentClient::connect_env()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("ssh agent unavailable: {e}"))?;
+                let identities = agent
+                    .request_identities()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("ssh agent has no identities: {e}"))?;
+                let mut ok = false;
+                for id in identities {
+                    let res = session
+                        .authenticate_publickey_with(&spec.user, id, None, &mut agent)
+                        .await;
+                    if let Ok(r) = res {
+                        if r.success() {
+                            ok = true;
+                            break;
+                        }
+                    }
+                }
+                ok
+            }
+        };
+        if !authed {
+            return Err(anyhow::anyhow!("ssh authentication was rejected"));
+        }
+        Ok(session)
+    }
+
+    /// A `direct-tcpip` channel to the forwarded endpoint, re-establishing the SSH
+    /// session first when it has gone away.
+    ///
+    /// ONE re-dial, under the session lock, so a driver pool opening four
+    /// connections at once rebuilds the tunnel once and not four times — and the
+    /// connection that loses the race uses what the winner built.
+    ///
+    /// A refusal from a session that is still UP is not this case: that is the far
+    /// side answering that the endpoint is down, and it is the answer, so it is
+    /// reported as it stands rather than treated as a reason to re-authenticate.
+    async fn channel_for(
+        cell: &Session,
+        spec: &TunnelSpec,
+        proxy: Option<&ProxySpec>,
+        host: &str,
+        port: u16,
+    ) -> anyhow::Result<russh::Channel<client::Msg>> {
+        for attempt in 0..2 {
+            let session = cell.lock().await.clone();
+            if !session.is_closed() {
+                match session
+                    .channel_open_direct_tcpip(host.to_string(), port as u32, "127.0.0.1", 0)
+                    .await
+                {
+                    Ok(c) => return Ok(c),
+                    // CHANNEL_OPEN_FAILURE is the one error the SSH SERVER itself sends: the
+                    // session works and the endpoint does not, so there is nothing to rebuild.
+                    Err(russh::Error::ChannelOpenFailure(why)) => {
+                        return Err(anyhow::anyhow!("the SSH server could not reach {host}:{port} — {why:?}"))
+                    }
+                    // Anything else is the transport: rebuild the session and try once more.
+                    Err(_) => {}
+                }
+            }
+            if attempt > 0 {
+                break;
+            }
+            let mut slot = cell.lock().await;
+            // Only the first one in rebuilds; the others take what it put there.
+            if Arc::ptr_eq(&slot, &session) {
+                let fresh = connect_session(spec, proxy).await.map_err(|e| {
+                    anyhow::anyhow!("the SSH tunnel to {} went away and could not be rebuilt: {e}", spec.host)
+                })?;
+                *slot = Arc::new(fresh);
+            }
+        }
+        Err(anyhow::anyhow!("the SSH tunnel to {} is down", spec.host))
+    }
+
+    impl TunnelGuard {
         /// Establish the SSH session, authenticate, and start forwarding a fresh
         /// local port to `(db_host, db_port)` over the tunnel.
         pub async fn open(
@@ -347,95 +576,9 @@ mod tunnel {
             db_host: &str,
             db_port: u16,
         ) -> anyhow::Result<Self> {
-            let config = Arc::new(client::Config::default());
-            // The SSH SERVER is dialled through the proxy too, when there is
-            // one. A proxy that fronted the database but not the bastion would
-            // be a proxy that is sometimes bypassed, and "sometimes bypassed"
-            // is the one thing a network rule must never be.
-            let mut session = match proxy {
-                Some(p) => {
-                    let stream = crate::proxy::dial(p, &spec.host, spec.port).await.map_err(|e| {
-                        anyhow::anyhow!(
-                            "reaching the SSH server {}:{} through the {} proxy failed: {e}",
-                            spec.host,
-                            spec.port,
-                            p.kind.label()
-                        )
-                    })?;
-                    client::connect_stream(config, stream, ClientHandler)
-                        .await
-                        .map_err(|e| {
-                            anyhow::anyhow!("ssh handshake with {}:{} failed: {e}", spec.host, spec.port)
-                        })?
-                }
-                None => client::connect(config, (spec.host.as_str(), spec.port), ClientHandler)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("ssh connect to {}:{} failed: {e}", spec.host, spec.port))?,
-            };
-
-            // Authenticate with the chosen method.
-            let authed = match &spec.auth {
-                TunnelAuth::Password { password } => {
-                    let pw = password.resolve().await?;
-                    // The resolved value is alive only here, so this is where a
-                    // failure that quotes it can be cleaned. It dies at the end
-                    // of this arm, as it always did.
-                    crate::audit::scrubbing(
-                        &pw,
-                        session
-                            .authenticate_password(&spec.user, pw.clone())
-                            .await
-                            .map_err(|e| anyhow::anyhow!("ssh password auth failed: {e}")),
-                    )?
-                    .success()
-                }
-                TunnelAuth::Key { path, passphrase } => {
-                    let pass = passphrase.resolve().await?;
-                    let pass_opt = if pass.is_empty() { None } else { Some(pass.as_str()) };
-                    // Both the passphrase and the path come out of this message.
-                    // The path because the engine cannot tell a path from a
-                    // passphrase typed where a path goes — which is the mistake
-                    // that put a credential in somebody's audit log.
-                    let key = crate::audit::scrubbing(
-                        &pass,
-                        russh::keys::load_secret_key(path, pass_opt)
-                            .map_err(|e| anyhow::anyhow!("cannot load ssh key '{path}': {e}")),
-                    )?;
-                    let with_hash = russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), None);
-                    session
-                        .authenticate_publickey(&spec.user, with_hash)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("ssh key auth failed: {e}"))?
-                        .success()
-                }
-                TunnelAuth::Agent => {
-                    let mut agent = russh::keys::agent::client::AgentClient::connect_env()
-                        .await
-                        .map_err(|e| anyhow::anyhow!("ssh agent unavailable: {e}"))?;
-                    let identities = agent
-                        .request_identities()
-                        .await
-                        .map_err(|e| anyhow::anyhow!("ssh agent has no identities: {e}"))?;
-                    let mut ok = false;
-                    for id in identities {
-                        let res = session
-                            .authenticate_publickey_with(&spec.user, id, None, &mut agent)
-                            .await;
-                        if let Ok(r) = res {
-                            if r.success() {
-                                ok = true;
-                                break;
-                            }
-                        }
-                    }
-                    ok
-                }
-            };
-            if !authed {
-                return Err(anyhow::anyhow!("ssh authentication was rejected"));
-            }
-
-            let session = Arc::new(session);
+            let session: Session =
+                Arc::new(tokio::sync::Mutex::new(Arc::new(connect_session(spec, proxy).await?)));
+            let fault: Fault = Arc::new(tokio::sync::Mutex::new(None));
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
                 .map_err(|e| anyhow::anyhow!("cannot bind local forward port: {e}"))?;
@@ -443,6 +586,9 @@ mod tunnel {
 
             let host = db_host.to_string();
             let sess = session.clone();
+            let flt = fault.clone();
+            let spec = spec.clone();
+            let proxy = proxy.cloned();
             let task = tokio::spawn(async move {
                 loop {
                     let (mut inbound, _peer) = match listener.accept().await {
@@ -450,23 +596,25 @@ mod tunnel {
                         Err(_) => break,
                     };
                     let sess = sess.clone();
+                    let flt = flt.clone();
                     let host = host.clone();
+                    let spec = spec.clone();
+                    let proxy = proxy.clone();
                     tokio::spawn(async move {
-                        // Each local connection gets its own direct-tcpip channel.
-                        let channel = match sess
-                            .channel_open_direct_tcpip(host, db_port as u32, "127.0.0.1", 0)
-                            .await
-                        {
+                        // Each local connection gets its own direct-tcpip channel — on a session
+                        // that is rebuilt first if the last one is gone.
+                        let channel = match channel_for(&sess, &spec, proxy.as_ref(), &host, db_port).await {
                             Ok(c) => c,
-                            // The far side refused. Returning drops `inbound`,
-                            // which closes the driver's socket, so the driver
-                            // reports a connection failure rather than hanging —
-                            // but the SSH server's REASON is lost here, which is
-                            // exactly why the endpoint stage asks the session
-                            // directly (see `NetContext::probe`) instead of
-                            // inferring anything from this path.
-                            Err(_) => return,
+                            Err(e) => {
+                                // Returning drops `inbound`, which closes the driver's socket; all the
+                                // driver can then say is that the connection went away, which is how a
+                                // dead tunnel came to be reported as `tls handshake eof`. So the reason
+                                // is KEPT here, where the failing statement can quote it.
+                                *flt.lock().await = Some(e.to_string());
+                                return;
+                            }
                         };
+                        *flt.lock().await = None;
                         let mut stream = channel.into_stream();
                         let _ = tokio::io::copy_bidirectional(&mut inbound, &mut stream).await;
                     });
@@ -479,6 +627,7 @@ mod tunnel {
                 port: db_port,
                 task,
                 session,
+                fault,
             })
         }
     }
@@ -560,6 +709,21 @@ mod tests {
                 mode.label()
             );
         }
+    }
+
+    /// Without a keepalive a silently dropped session is never noticed, and the
+    /// forward goes on accepting connections it can only drop.
+    #[cfg(feature = "tunnel")]
+    #[test]
+    fn an_idle_tunnel_is_kept_alive_and_its_death_is_noticed() {
+        let c = tunnel::client_config();
+        assert_eq!(c.keepalive_interval, Some(Duration::from_secs(20)));
+        assert_eq!(c.keepalive_max, 3);
+    }
+
+    #[tokio::test]
+    async fn no_tunnel_means_no_tunnel_fault_to_quote() {
+        assert_eq!(NetContext::new(None).tunnel_fault().await, None);
     }
 
     #[test]

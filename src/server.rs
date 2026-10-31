@@ -517,6 +517,19 @@ impl Server {
             .ok_or_else(|| anyhow::anyhow!("no such connection {id}"))
     }
 
+    /// Why the last connection through this connection's SSH tunnel failed, if one did.
+    ///
+    /// A driver that rides a tunnel dials a loopback port, so all it can report is what
+    /// that socket did (`tls handshake eof`). The forward is the only thing that knows
+    /// the far side was never reached, so a failing statement asks it and says so.
+    async fn tunnel_fault(&self, id: u64) -> Option<String> {
+        let net = {
+            let conns = self.inner.conns.lock().unwrap();
+            conns.get(&id).map(|e| e._net.clone())
+        }?;
+        net.tunnel_fault().await
+    }
+
     fn conn(&self, id: u64) -> anyhow::Result<Conn> {
         self.inner
             .conns
@@ -1305,6 +1318,7 @@ impl Server {
 
         // Run the statement in the background.
         let server = self.clone();
+        let conn_id = p.conn_id;
         tokio::spawn(async move {
             let started = Instant::now();
             let mut guard = conn.lock().await;
@@ -1361,9 +1375,13 @@ impl Server {
                     }
                 }
                 Err(e) => {
+                    let why = match server.tunnel_fault(conn_id).await {
+                        Some(w) => format!("{e}\n(the SSH tunnel: {w})"),
+                        None => e.to_string(),
+                    };
                     c.status = CallStatus::Failed;
-                    c.error = Some(e.to_string());
-                    server.notify_state(call_id, CallStatus::Failed, ms, Some(e.to_string()), None);
+                    c.error = Some(why.clone());
+                    server.notify_state(call_id, CallStatus::Failed, ms, Some(why), None);
                     drop(c);
                     // A write that was allowed and then FAILED belongs in the log
                     // as much as one that went through: it is the record of an
