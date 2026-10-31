@@ -7,8 +7,8 @@
 // find/aggregate stream a live cursor (real server-side paging); a document is
 // rendered as one grid row per top-level field, with a trailing `_document`
 // column holding the whole document JSON (so nothing is lost when documents are
-// heterogeneous). Schema browsing maps a database→collections; columns are
-// sampled from one document (MongoDB is schemaless).
+// heterogeneous). Schema browsing maps a database→collections; columns are the
+// union of the fields of a sample of documents (MongoDB is schemaless).
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -502,13 +502,28 @@ fn cell(b: &Bson) -> Value {
 /// keys in document order; a synthetic `_document` column always trails so a
 /// heterogeneous document set is never truncated.
 fn column_order(doc: &Document) -> Vec<String> {
+    columns_of(std::slice::from_ref(doc))
+}
+
+/// How many documents decide a result's columns. Within the server's default first
+/// batch of 101, so sampling them adds no round trip in the ordinary case.
+const COLUMN_SAMPLE: usize = 100;
+
+/// The union of the fields of `docs`: `_id` first, the rest in the order they were
+/// first seen. One document is not enough, because a collection whose documents
+/// differ would show only the fields the first one happens to have.
+fn columns_of(docs: &[Document]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
     let mut keys: Vec<String> = Vec::new();
-    if doc.contains_key("_id") {
+    if docs.iter().any(|d| d.contains_key("_id")) {
+        seen.insert("_id");
         keys.push("_id".to_string());
     }
-    for (k, _) in doc.iter() {
-        if k != "_id" {
-            keys.push(k.clone());
+    for doc in docs {
+        for (k, _) in doc.iter() {
+            if seen.insert(k.as_str()) {
+                keys.push(k.clone());
+            }
         }
     }
     keys
@@ -876,26 +891,32 @@ impl Connection for MongoConnection {
     }
 
     async fn columns(&mut self, obj: &ObjRef) -> anyhow::Result<Vec<TableColumn>> {
-        // Schemaless: sample one document and expose its top-level fields. `_id` is mongo's primary key —
+        // Schemaless: sample documents and expose the union of their top-level fields. `_id` is mongo's primary key —
         // every document has one, it is unique, and it is immutable — so it is the field the grid addresses
         // a row by. That is a property of the STORE, not of this sample, hence the flat name check.
         let coll = self.client.database(&self.db).collection::<Document>(&obj.name);
-        let sample = coll
-            .find_one(Document::new())
+        let sample: Vec<Document> = coll
+            .find(Document::new())
+            .limit(COLUMN_SAMPLE as i64)
             .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<_, _>>()
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        match sample {
-            Some(doc) => Ok(columns_for(&column_order(&doc))
-                .into_iter()
-                .map(|c| TableColumn {
-                    primary: c.name == "_id",
-                    references: None,
-                    name: c.name,
-                    type_name: c.type_name,
-                })
-                .collect()),
-            None => Ok(Vec::new()),
+        if sample.is_empty() {
+            return Ok(Vec::new());
         }
+        Ok(columns_for(&columns_of(&sample))
+            .into_iter()
+            .map(|c| TableColumn {
+                primary: c.name == "_id",
+                references: None,
+                name: c.name,
+                type_name: c.type_name,
+            })
+            .collect())
     }
     async fn indexes(&mut self, obj: &ObjRef) -> anyhow::Result<Vec<Index>> {
         // `listIndexes` is the engine's own answer, so a compound/unique index reads exactly as the server
@@ -1000,13 +1021,16 @@ impl Connection for MongoConnection {
     }
 }
 
-/// A live cursor result. The first document is read at open (to derive the stable
-/// column order); it is then yielded first and the rest streamed on demand.
+/// A live cursor result. The first documents are read at open to derive the stable
+/// column set; they are then yielded first and the rest streamed on demand.
 struct MongoCursorStream {
     cursor: Cursor<Document>,
     keys: Vec<String>,
     columns: Vec<Column>,
-    first: Option<Document>,
+    sampled: std::collections::VecDeque<Document>,
+    /// An error met while sampling, after at least one document. Raised once the
+    /// reader has been given the documents before it.
+    failure: Option<anyhow::Error>,
     done: bool,
     total: Option<usize>,
 }
@@ -1016,19 +1040,32 @@ impl MongoCursorStream {
         mut cursor: Cursor<Document>,
         total: Option<usize>,
     ) -> anyhow::Result<Box<dyn ResultStream>> {
-        let first = match cursor.next().await {
-            Some(Ok(doc)) => Some(doc),
-            Some(Err(e)) => return Err(anyhow::anyhow!("{e}")),
-            None => None,
-        };
-        let keys = first.as_ref().map(column_order).unwrap_or_default();
+        let mut sampled = Vec::new();
+        let mut failure = None;
+        let mut done = false;
+        while sampled.len() < COLUMN_SAMPLE {
+            match cursor.next().await {
+                Some(Ok(doc)) => sampled.push(doc),
+                Some(Err(e)) if sampled.is_empty() => return Err(anyhow::anyhow!("{e}")),
+                Some(Err(e)) => {
+                    failure = Some(anyhow::anyhow!("{e}"));
+                    break;
+                }
+                None => {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        let keys = columns_of(&sampled);
         let columns = columns_for(&keys);
         Ok(Box::new(MongoCursorStream {
             cursor,
             keys,
             columns,
-            first,
-            done: false,
+            sampled: sampled.into(),
+            failure,
+            done,
             total,
         }))
     }
@@ -1045,12 +1082,23 @@ impl ResultStream for MongoCursorStream {
     }
 
     async fn next_page(&mut self, n: usize) -> anyhow::Result<Option<Vec<Vec<Value>>>> {
-        if self.done && self.first.is_none() {
-            return Ok(None);
-        }
         let mut rows: Vec<Vec<Value>> = Vec::new();
-        if let Some(doc) = self.first.take() {
+        while rows.len() < n {
+            let Some(doc) = self.sampled.pop_front() else { break };
             rows.push(doc_to_row(&doc, &self.keys));
+        }
+        if self.sampled.is_empty() {
+            if let Some(e) = self.failure.take() {
+                // The documents before the error go out first; the next call raises it.
+                if rows.is_empty() {
+                    return Err(e);
+                }
+                self.failure = Some(e);
+                return Ok(Some(rows));
+            }
+        }
+        if self.done && rows.is_empty() {
+            return Ok(None);
         }
         while rows.len() < n && !self.done {
             match self.cursor.next().await {
@@ -1070,6 +1118,27 @@ impl ResultStream for MongoCursorStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_columns_are_the_union_of_the_sample() {
+        use mongodb::bson::doc;
+        let docs = [
+            doc! { "question": "a", "_id": 1, "answercorrectopen": "x" },
+            doc! { "_id": 2, "question": "b", "answersmultiple": [1], "type": "multi" },
+            doc! { "type": "open", "tags": ["t"] },
+        ];
+        assert_eq!(
+            columns_of(&docs),
+            ["_id", "question", "answercorrectopen", "answersmultiple", "type", "tags"]
+        );
+    }
+
+    #[test]
+    fn no_documents_mean_no_columns_and_a_later_id_still_leads() {
+        use mongodb::bson::doc;
+        assert!(columns_of(&[]).is_empty());
+        assert_eq!(columns_of(&[doc! { "a": 1 }, doc! { "_id": 2 }]), ["_id", "a"]);
+    }
 
     /// Every connect is BOUNDED. The driver's default is thirty seconds, which
     /// is how long a wrong host used to take to say so, and the default is what
