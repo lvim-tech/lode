@@ -208,6 +208,7 @@ person's work, which is what read-only is for.
 | `query.release` | `{ call_id }` | `{}` |
 | `query.cell` | `{ call_id, row, col }` | `{ value }` — one full cell |
 | `query.split` | `{ driver, text }` | `{ statements }` (`proto >= 21`) |
+| `conn.parse_url` | `{ url }` | `{ driver, spec, notes, has_password }` (`proto >= 30`) — a connection URL read into a spec; nothing is dialled |
 
 `query.split` turns one buffer into the statements it holds, and it is in the
 engine because splitting SQL is a fact about a **dialect**: a semicolon inside a
@@ -302,6 +303,37 @@ time. The source file is only read.
 
 The database lives at `$LODE_DATA_DIR/lode.db`, else
 `$XDG_DATA_HOME/lode/lode.db`, else `~/.local/share/lode/lode.db`.
+
+The directory is made `0700` and the database (with its `-wal` and `-shm`)
+`0600`: it holds every saved connection's host and user, the history and the
+audit log. History statements and the statements in the approval queue are
+stored **redacted**, the same way the audit log redacts them; an approval is
+still matched to the exact statement it was asked with, by a SHA-256 digest of
+that text.
+
+Nothing is trimmed by default. `LODE_HISTORY_KEEP_DAYS` and
+`LODE_AUDIT_KEEP_DAYS` (whole days; unset, `0` or not a number means keep
+everything) delete older rows once, when the engine opens the store.
+
+`LODE_CONNECT_TIMEOUT` (seconds, default `30`, `0` for none) bounds a driver's
+whole connect, a TCP dial, a proxy handshake, an SSH session's handshake and
+authentication, and a call to the keyring agent.
+
+`LODE_STATEMENT_TIMEOUT` (seconds; unset or `0` means no limit) stops a
+statement that runs longer, the way a cancel stops it, and fails the call with
+a message that names the variable.
+
+`LODE_MAX_RESULT_MB` (default `512`, `0` for none) is how much of ONE result the
+engine holds. A driver that reads rows as they come stops reading there; the
+page answer then says `truncated` and gives no total, so a client never shows a
+cut result as the whole one. Narrow it with `WHERE` or `LIMIT`.
+
+An SSH host key is checked against `~/.ssh/known_hosts` and lode's own
+`known_hosts` together, and it is known if **any** entry for the host is that
+key, as in OpenSSH. A host seen for the first time is trusted and recorded in
+lode's own file (trust on first use). The connect does not wait for an answer,
+but it is not silent: the key's fingerprint goes out on `daemon.log` at `warn`,
+and an `ssh.host_key` / `learned` row goes into the audit log.
 
 ### The cloud drivers, and what is NOT verified about them
 
@@ -613,6 +645,13 @@ profile *and* spelling one out is refused rather than resolved by precedence —
 precedence means one of the two silently losing, and a connection with two
 tunnels is one whose author believed something untrue about it.
 
+A connection may carry an **environment tag**, `env`: `dev`, `test`, `stage`
+or `prod`. The engine stores it with the spec and does not act on it; it is
+there so every client shows the same thing next to the name (PROD in red), and
+the clients move a `prod` connection off the `open` policy when the tag is set.
+The cheapest guard there is against running something on the wrong database is
+seeing which one it is.
+
 Removing a profile answers with `was_used_by`: it IS removed, because it is the
 person's data, but a removal that takes several connections down without saying
 so is a surprise rather than a choice.
@@ -869,11 +908,17 @@ speaks the protocol above, and holds no driver of its own. It opens no socket to
 a database and resolves no credential. If it crashes the engine's connections go
 with it and nothing else; if the engine crashes the window survives and says so.
 
-What it does: saved connections, the schema tree, a multi-tab query editor, a
-virtualised result grid with forward and backward paging and cancel, saved
-queries, shared history, and export to CSV / TSV / JSON. **The UI thread never
-waits on a database** — every request is sent and collected in a later frame, so
-a slow query leaves the rest of the window usable.
+What it does: saved connections (in folders), the schema tree with its fields,
+indexes and foreign keys, a multi-tab, multi-line statement editor with
+highlighting and completion, several statements in one run (asked about first),
+a virtualised result grid with forward and backward paging and cancel, a tree
+and a JSON view for documents, in-grid and whole-document row editing, a visual
+query builder, charts and dashboards, a schema diagram, saved queries, shared
+history and the audit log, scripts, the MCP approval queue, a command palette
+(`ctrl-p`), changeable keys, and export of the loaded page or the whole result
+to CSV / TSV / JSON. The window is in English or Bulgarian. **The UI thread
+never waits on a database** — every request is sent and collected in a later
+frame, so a slow query leaves the rest of the window usable.
 
 ### The connection form
 
@@ -920,12 +965,10 @@ The text size is set in **Settings → General** and remembered; every other siz
 
 ### What it does not do yet
 
-A multi-line statement editor (the statement box is one line), several
-statements in one run, foreign keys and a schema diagram, and a face for the
-MCP approval queue. They are the next steps, not hidden ones.
-
-Charts, dashboards, a visual query builder, in-grid row editing, scripting,
-connection hooks and the MCP server are **built**.
+The editor has no find and replace, no multi-line lexer state (a `/* … */`
+comment over several lines is coloured line by line) and no run-the-statement-
+under-the-caret; there is no high-contrast theme of its own. They are the next
+steps, not hidden ones.
 
 ### Themes
 
