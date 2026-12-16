@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -34,6 +34,7 @@ where
 use serde_json::{json, Value as Json};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::Notify;
 
 use crate::audit;
 use crate::dashboard;
@@ -51,6 +52,9 @@ type Conn = Arc<AsyncMutex<Box<dyn Connection>>>;
 /// How long `conn.test`'s endpoint stage waits for a TCP socket before calling
 /// the host unreachable — long enough for a slow remote, short enough that a
 /// blackholed address does not hang the form's Test button.
+/// The most rows one `query.page` returns.
+const MAX_PAGE_ROWS: usize = 50_000;
+
 const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A live connection plus the NetContext that owns its SSH tunnel (if any) — the
@@ -235,11 +239,21 @@ struct Call {
     affected: Option<u64>,
     error: Option<String>,
     cancel: Option<Box<dyn CancelHandle>>,
+    /// For a driver that is stopped by dropping its statement
+    /// (`Connection::cancel_by_drop`): the signal `query.cancel` fires. Set
+    /// under the same lock as `status`, so a cancel can never fall between the
+    /// check and the start of the statement.
+    stop: Option<Arc<Notify>>,
+    /// The connection this call ran on, so a disconnect can stop and let go of
+    /// what is still running on it.
+    conn_id: u64,
 }
 
 impl Call {
-    fn new() -> Self {
+    fn new(conn_id: u64) -> Self {
         Call {
+            stop: None,
+            conn_id,
             status: CallStatus::Running,
             columns: Vec::new(),
             stream: None,
@@ -419,6 +433,30 @@ impl Server {
                     "message": format!("the audit record could not be written: {e} — this operation is NOT in the log"),
                 }),
             ));
+        }
+    }
+
+    /// Say which SSH host keys were just recorded on first sight (trust on first
+    /// use), on `daemon.log` and in the audit log.
+    ///
+    /// The connect is NOT held for an answer — the protocol has no question to
+    /// ask with, and a client that never answers must not be a connection that
+    /// never opens. What this adds is that learning a key is no longer silent:
+    /// the fingerprint is shown, so it can be compared with the server's, and
+    /// the record says when it was first trusted.
+    async fn report_learned_keys(&self, conn: Option<&str>) {
+        for k in crate::net::take_learned_keys() {
+            let message = format!(
+                "first connection to the SSH server {}:{} — its {} host key {} was recorded in {}. \
+                 Compare that fingerprint with the server's own (ssh-keygen -lf on the server); \
+                 if they differ, remove the entry and do not use this connection",
+                k.host, k.port, k.algorithm, k.fingerprint, k.file
+            );
+            self.send(rpc::notification("daemon.log", json!({ "level": "warn", "message": message })));
+            let mut r = audit::Record::new("ssh.host_key", "learned");
+            r.conn = conn.map(str::to_string);
+            r.statement = format!("{}:{} {} {}", k.host, k.port, k.algorithm, k.fingerprint);
+            self.audit(r).await;
         }
     }
 
@@ -602,15 +640,13 @@ impl Server {
             .and_then(|e| e.name.clone());
 
         // Is there already a person's YES for exactly this?
+        // Asked of the store, not compared here: the listed statement is
+        // redacted, and the match is by the digest of the exact text.
         let approved = match self.store() {
-            Ok(store) => {
-                let pending = store.list_approvals(Some("approved".into()), 200).await.unwrap_or_default();
-                pending.iter().find_map(|a| {
-                    let same = a.get("statement").and_then(|x| x.as_str()) == Some(statement)
-                        && a.get("conn").and_then(|x| x.as_str()) == conn_name.as_deref();
-                    if same { a.get("id").and_then(|x| x.as_i64()) } else { None }
-                })
-            }
+            Ok(store) => store
+                .approved_for(conn_name.clone(), statement.to_string())
+                .await
+                .unwrap_or_default(),
             Err(_) => None,
         };
 
@@ -735,6 +771,7 @@ impl Server {
             "row.write" => self.row_write(params).await,
             "instance.metrics" => self.metrics(params).await,
             "query.split" => Self::query_split(params),
+            "conn.parse_url" => Self::parse_url(params),
             "instance.inspect" => self.inspect(params).await,
             "instance.action" => self.instance_action(params).await,
             // ── saved state (proto 2) ───────────────────────────────────────
@@ -824,7 +861,18 @@ impl Server {
             .await?;
         let net = NetContext::with_proxy(spec.tunnel.clone(), spec.proxy.clone());
         let started = Instant::now();
-        let conn = match driver.connect(&spec, net.clone()).await {
+        // Under a limit, here, once for every driver: a host that drops SYNs
+        // is two minutes of spinner otherwise, and only some drivers have a
+        // connect timeout of their own to set.
+        let connected = crate::net::within(
+            format!("connecting to {target}"),
+            driver.connect(&spec, net.clone()),
+        )
+        .await;
+        // Told whether or not the connect then worked: the key is recorded
+        // either way, and the failure is when somebody is looking.
+        self.report_learned_keys(spec.name.as_deref()).await;
+        let conn = match connected {
             Ok(c) => c,
             Err(e) => {
                 let mut r = audit::Record::new("conn.connect", "failed");
@@ -954,6 +1002,8 @@ impl Server {
             }
             other => Err(anyhow::anyhow!("unknown test stage '{other}'")),
         };
+        // A test that reached an SSH server for the first time recorded its key.
+        self.report_learned_keys(p.spec.name.as_deref()).await;
         let detail = match outcome {
             Ok(d) => audit::scrub(&d, &guard),
             Err(e) => return Err(anyhow::anyhow!("{}", audit::scrub(&e.to_string(), &guard))),
@@ -1077,7 +1127,7 @@ impl Server {
     async fn test_connect(&self, spec: &ConnSpec, stage: &str) -> anyhow::Result<String> {
         let driver = self.inner.registry.get(&spec.driver)?;
         let net = NetContext::with_proxy(spec.tunnel.clone(), spec.proxy.clone());
-        let conn = driver.connect(spec, net.clone()).await?;
+        let conn = crate::net::within("the connection test", driver.connect(spec, net.clone())).await?;
         let native = conn.encrypted();
         let tunneled = net.tunneled();
         let _ = conn.close().await;
@@ -1148,11 +1198,40 @@ impl Server {
             r.driver = Some(entry.driver.clone());
             r.policy = Some(entry.policy.label().to_string());
             self.audit(r).await;
+            // Stop what is still RUNNING on this connection first. A statement
+            // in flight holds a clone of the connection, so `try_unwrap` below
+            // failed, `close()` was skipped, and the statement went on running
+            // on the server after the person had disconnected from it.
+            // Finished calls are left alone: their rows are the client's to
+            // page and release, and they need no connection.
+            let on_it: Vec<Arc<AsyncMutex<Call>>> =
+                self.inner.calls.lock().unwrap().values().cloned().collect();
+            for call in on_it {
+                if call.lock().await.conn_id == p.conn_id {
+                    let _ = Self::stop_call(&call).await;
+                }
+            }
             // Reclaim the Box out of the Arc<Mutex> to call the by-value close().
+            // A cancelled statement lets go of its clone when its task ends, so
+            // wait for that — briefly: a driver that cannot be stopped must not
+            // hold the disconnect forever, and dropping the Arc still frees the
+            // connection when that statement does end.
             // Dropping `entry._net` afterwards tears down any SSH tunnel.
-            if let Ok(mutex) = Arc::try_unwrap(entry.conn) {
-                let boxed = mutex.into_inner();
-                let _ = boxed.close().await;
+            let mut conn = entry.conn;
+            let deadline = Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                match Arc::try_unwrap(conn) {
+                    Ok(mutex) => {
+                        let boxed = mutex.into_inner();
+                        let _ = boxed.close().await;
+                        break;
+                    }
+                    Err(shared) if Instant::now() < deadline => {
+                        conn = shared;
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    Err(_) => break,
+                }
             }
             let name = entry.spec.name.clone();
             let _ = self
@@ -1310,7 +1389,7 @@ impl Server {
             .unwrap_or(false);
 
         let call_id = self.inner.next_call.fetch_add(1, Ordering::Relaxed);
-        let call = Arc::new(AsyncMutex::new(Call::new()));
+        let call = Arc::new(AsyncMutex::new(Call::new(p.conn_id)));
         self.inner.calls.lock().unwrap().insert(call_id, call.clone());
 
         // Respond with the call_id NOW — before the worker below can emit a state notification.
@@ -1322,18 +1401,107 @@ impl Server {
         tokio::spawn(async move {
             let started = Instant::now();
             let mut guard = conn.lock().await;
-            // Register a cancel handle before running, so query.cancel can stop it.
-            if let Some(tok) = guard.cancel_token() {
-                call.lock().await.cancel = Some(tok);
+            // A call cancelled while it WAITED for the connection must not run
+            // at all. Without this check it waited its turn, ran in full —
+            // writes included — and only then reported "cancelled", which was
+            // a lie about a statement that had done everything it was asked.
+            // The check and the handle are set under ONE lock of the call, so
+            // a cancel lands either before (and is seen here) or after (and
+            // finds the handle).
+            let (cancelled_early, drops) = {
+                let mut c = call.lock().await;
+                if c.status == CallStatus::Cancelled {
+                    (true, None)
+                } else {
+                    // Register a cancel handle before running, so query.cancel can stop it.
+                    c.cancel = guard.cancel_token();
+                    let drops = c.cancel.is_none() && guard.cancel_by_drop();
+                    if drops {
+                        c.stop = Some(Arc::new(Notify::new()));
+                    }
+                    (false, c.stop.clone())
+                }
+            };
+            if cancelled_early {
+                drop(guard);
+                let ms = started.elapsed().as_millis() as u64;
+                server.notify_state(call_id, CallStatus::Cancelled, ms, None, None);
+                if let Some(mut r) = pending {
+                    r.outcome = "cancelled".into();
+                    r.ms = Some(ms as i64);
+                    r.because("cancelled before it ran: the statement never reached the database");
+                    server.audit(r).await;
+                }
+                return;
             }
-            let outcome = guard.execute(&p.statement).await;
-            drop(guard);
+            // A driver with no protocol-level cancel, whose statement can be
+            // stopped by DROPPING it (an HTTP request, a multiplexed command,
+            // an interruptible embedded engine): the statement races a cancel
+            // signal, and losing the race drops it. Without this the call read
+            // "cancelled" while the statement held the connection to the end,
+            // and the next action on that connection hung behind it.
+            let stoppable = drops.is_some();
+            let run = async {
+                match drops {
+                    Some(stop) => tokio::select! {
+                        r = guard.execute(&p.statement) => Some(r),
+                        _ = stop.notified() => None,
+                    },
+                    None => Some(guard.execute(&p.statement).await),
+                }
+            };
+            // A STATEMENT TIMEOUT, when one is set (`LODE_STATEMENT_TIMEOUT`,
+            // seconds; off by default — a long report is not a fault). On
+            // expiry the statement is stopped the way a cancel stops it: the
+            // future is dropped, and a driver with a server-side cancel is sent
+            // one too, because dropping the future alone leaves the database
+            // still working and the connection busy behind it.
+            let outcome = match statement_timeout() {
+                None => run.await,
+                Some(limit) => match tokio::time::timeout(limit, run).await {
+                    Ok(o) => o,
+                    Err(_) => {
+                        let handle = call.lock().await.cancel.take();
+                        let sent = handle.is_some();
+                        if let Some(h) = handle {
+                            let _ = h.cancel().await;
+                        }
+                        // "Stopped" only when something did stop it. A driver with neither a cancel nor a
+                        // drop-to-stop statement only had its future let go of: the server may still be at it.
+                        Some(Err(anyhow::anyhow!(if sent || stoppable {
+                            format!("the statement was stopped after {}s (LODE_STATEMENT_TIMEOUT)", limit.as_secs())
+                        } else {
+                            format!(
+                                "the statement was abandoned after {}s (LODE_STATEMENT_TIMEOUT); \
+                                 this driver cannot stop it, so it may still be running on the server",
+                                limit.as_secs()
+                            )
+                        })))
+                    }
+                },
+            };
 
             let ms = started.elapsed().as_millis() as u64;
             let mut c = call.lock().await;
             // Drop the cancel handle the moment the call leaves the running state — a stale handle taken by a
             // late query.cancel would fire a connection-level cancel against whatever that connection runs NEXT.
+            // It is cleared BEFORE the connection is let go: the other order left a window in which the next
+            // call had the connection and this call's handle could still be taken and fired at it.
             c.cancel = None;
+            c.stop = None;
+            drop(guard);
+            let Some(outcome) = outcome else {
+                // Dropped by a cancel. `cancel` has already marked the call.
+                c.status = CallStatus::Cancelled;
+                server.notify_state(call_id, CallStatus::Cancelled, ms, None, None);
+                drop(c);
+                if let Some(mut r) = pending {
+                    r.outcome = "cancelled".into();
+                    r.ms = Some(ms as i64);
+                    server.audit(r).await;
+                }
+                return;
+            };
             if c.status == CallStatus::Cancelled {
                 server.notify_state(call_id, CallStatus::Cancelled, ms, None, None);
                 drop(c);
@@ -1464,7 +1632,11 @@ impl Server {
 
         // Pull from the stream into the buffer until it holds `from + n` rows
         // (or the stream is exhausted) — this supports backward paging too.
-        let need = p.from + p.n;
+        // Saturating: `from`/`n` come off the wire, and an overflow here is a panic.
+        // And BOUNDED: a page asked for with an enormous `n` pulled the whole
+        // stream into the buffer in one request, which is the very thing paging
+        // is there to avoid. A client that wants more asks again.
+        let need = p.from.saturating_add(p.n.min(MAX_PAGE_ROWS));
         while !c.exhausted && c.buffer.len() < need {
             let want = need - c.buffer.len();
             let pulled = match c.stream.as_mut() {
@@ -1479,11 +1651,18 @@ impl Server {
 
         // Total, best source first: a driver's UP-FRONT count (e.g. Mongo `count_documents` for a find),
         // else the exact buffered length once the stream has been read to the end, else unknown.
-        let total = c
-            .stream
-            .as_ref()
-            .and_then(|s| s.total())
-            .or(if c.exhausted { Some(c.buffer.len()) } else { None });
+        // A result the driver stopped reading at the memory budget has NO
+        // total: the length of what was read is not the size of the result,
+        // and reporting it as one would show a partial table as the whole.
+        let truncated = c.stream.as_ref().and_then(|s| s.truncated());
+        let total = if truncated.is_some() {
+            None
+        } else {
+            c.stream
+                .as_ref()
+                .and_then(|s| s.total())
+                .or(if c.exhausted { Some(c.buffer.len()) } else { None })
+        };
         let start = p.from.min(c.buffer.len());
         let end = need.min(c.buffer.len());
         let rows = &c.buffer[start..end];
@@ -1497,6 +1676,7 @@ impl Server {
             "has_more": has_more,
             "total": total,
             "affected": c.affected,
+            "truncated": truncated,
         }))
     }
 
@@ -1507,17 +1687,31 @@ impl Server {
         }
         let p: P = serde_json::from_value(params)?;
         let call = self.call(p.call_id)?;
+        Self::stop_call(&call).await?;
+        Ok(json!({}))
+    }
+
+    /// Stop one call, by whichever means its driver has: the protocol-level
+    /// handle, or the drop signal. A call that has finished is left alone.
+    async fn stop_call(call: &Arc<AsyncMutex<Call>>) -> anyhow::Result<()> {
         let handle = {
             let mut c = call.lock().await;
-            if c.status == CallStatus::Running {
-                c.status = CallStatus::Cancelled;
+            if c.status != CallStatus::Running {
+                return Ok(());
+            }
+            c.status = CallStatus::Cancelled;
+            // `notify_one` keeps a permit when nobody is waiting yet, so a
+            // cancel that lands before the statement's select is polled is not
+            // lost.
+            if let Some(stop) = c.stop.take() {
+                stop.notify_one();
             }
             c.cancel.take()
         };
         if let Some(h) = handle {
             h.cancel().await?;
         }
-        Ok(json!({}))
+        Ok(())
     }
 
     /// Drop a finished call's server-side buffer (all its paged rows). The Lua client releases the call_id it
@@ -1760,6 +1954,16 @@ impl Server {
     ///
     /// Not a method on `self`: it touches no connection and no store, and a
     /// client may ask about a driver it has not connected to.
+    /// A connection URL → driver, spec and notes (`dsn::parse`). Pure: nothing is dialled or stored.
+    fn parse_url(params: Json) -> anyhow::Result<Json> {
+        #[derive(Deserialize)]
+        struct P {
+            url: String,
+        }
+        let p: P = serde_json::from_value(params)?;
+        crate::dsn::parse(&p.url).map(|x| x.to_json()).map_err(anyhow::Error::msg)
+    }
+
     fn query_split(params: Json) -> anyhow::Result<Json> {
         #[derive(Deserialize)]
         struct P {
@@ -1861,9 +2065,7 @@ impl Server {
                 // ALWAYS dangerous, said plainly: there is one action and it
                 // ends somebody's session.
                 "dangerous": true,
-                "reason": format!(
-                    "this ends a session on the server and rolls back whatever it was doing"
-                ),
+                "reason": "this ends a session on the server and rolls back whatever it was doing",
             }));
         }
         let conn = self.conn(p.conn_id)?;
@@ -2980,4 +3182,14 @@ impl Server {
 
 fn default_n() -> usize {
     200
+}
+
+/// How long one statement may run, from `LODE_STATEMENT_TIMEOUT` (seconds).
+/// Unset or 0 is no limit.
+fn statement_timeout() -> Option<Duration> {
+    std::env::var("LODE_STATEMENT_TIMEOUT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .map(Duration::from_secs)
 }

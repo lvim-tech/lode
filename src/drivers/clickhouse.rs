@@ -91,7 +91,7 @@ const META: DriverMeta = DriverMeta {
     caps: Caps {
         sql: true,
         schemas: true,
-        cancel: false, // HTTP query cancel (KILL QUERY by query_id) is a later add
+        cancel: true, // by dropping the HTTP request (`cancel_by_drop`); KILL QUERY by query_id is a later add
         tls: true,
         tunnel: true,
         multi_db: true,
@@ -249,10 +249,28 @@ fn cell(v: &serde_json::Value) -> Value {
 impl ClickhouseConnection {
     /// Run a query, requesting JSONCompact, and parse the columns + rows.
     async fn query_json(&self, sql: &str) -> anyhow::Result<(Vec<Column>, Vec<Vec<Value>>)> {
+        self.query_json_within(sql, None).await
+    }
+
+    /// `query_json`, asking the SERVER to stop at `cap` bytes of result
+    /// (`max_result_bytes` with `result_overflow_mode=break`): the whole body
+    /// is read into memory before it is parsed, so the only way to bound it is
+    /// for the server not to send it.
+    async fn query_json_within(
+        &self,
+        sql: &str,
+        cap: Option<usize>,
+    ) -> anyhow::Result<(Vec<Column>, Vec<Vec<Value>>)> {
+        let cap = cap.map(|c| c.to_string());
+        let mut q: Vec<(&str, &str)> = vec![("database", self.database.as_str()), ("default_format", "JSONCompact")];
+        if let Some(c) = cap.as_deref() {
+            q.push(("max_result_bytes", c));
+            q.push(("result_overflow_mode", "break"));
+        }
         let resp = self
             .client
             .post(&self.base)
-            .query(&[("database", self.database.as_str()), ("default_format", "JSONCompact")])
+            .query(&q)
             .header("X-ClickHouse-User", &self.user)
             .header("X-ClickHouse-Key", &self.password)
             .body(sql.to_string())
@@ -298,6 +316,11 @@ impl ClickhouseConnection {
 
 #[async_trait]
 impl Connection for ClickhouseConnection {
+    /// Stopped by dropping the statement: an HTTP request: dropping it closes that request and no other.
+    fn cancel_by_drop(&self) -> bool {
+        true
+    }
+
     async fn databases(&mut self) -> anyhow::Result<Vec<String>> {
         self.string_column("SELECT name FROM system.databases ORDER BY name")
             .await
@@ -413,8 +436,15 @@ impl Connection for ClickhouseConnection {
     }
 
     async fn execute(&mut self, stmt: &str) -> anyhow::Result<Box<dyn ResultStream>> {
-        let (columns, rows) = self.query_json(stmt).await?;
-        Ok(Box::new(super::buffered::BufferedStream::new(columns, rows, None)))
+        let mut budget = super::buffered::RowBudget::new();
+        // Twice the engine's budget from the server: its byte count is of the
+        // result as ClickHouse holds it, not as the engine does, and a cap
+        // that cut BEFORE the engine's own would cut silently. Past it, the
+        // engine's budget has always cut first, and says so.
+        let cap = budget.bytes().map(|b| b.saturating_mul(2));
+        let (columns, rows) = self.query_json_within(stmt, cap).await?;
+        let rows = budget.keep(rows);
+        Ok(Box::new(super::buffered::BufferedStream::new(columns, rows, None).cut(&budget)))
     }
 
     fn encrypted(&self) -> bool {

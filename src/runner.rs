@@ -29,8 +29,6 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
-#[cfg(unix)]
-use std::os::unix::process::CommandExt as _;
 
 /// How long a hook or a script may run before it is stopped.
 ///
@@ -71,8 +69,16 @@ impl Lang {
     /// looked for. "lua: not found" sends somebody to install Lua; "could not
     /// run the script" sends them nowhere.
     pub fn interpreter(self) -> anyhow::Result<String> {
+        self.interpreter_on(std::env::var_os("PATH"))
+    }
+
+    /// [`Lang::interpreter`] against a given PATH. Separate so a test can ask
+    /// about an empty one without SETTING it: the process environment is
+    /// shared by every test thread, and the scripts running beside that test
+    /// could not find `sh` while it was set.
+    fn interpreter_on(self, path: Option<std::ffi::OsString>) -> anyhow::Result<String> {
         for c in self.candidates() {
-            if which(c) {
+            if which(path.as_deref(), c) {
                 return Ok(c.to_string());
             }
         }
@@ -86,9 +92,9 @@ impl Lang {
 
 /// Is `prog` on PATH? Written out because the alternative is a dependency for
 /// four lines.
-fn which(prog: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else { return false };
-    std::env::split_paths(&path).any(|dir| {
+fn which(path: Option<&std::ffi::OsStr>, prog: &str) -> bool {
+    let Some(path) = path else { return false };
+    std::env::split_paths(path).any(|dir| {
         let p = dir.join(prog);
         // Executable by somebody. A file that is there and not runnable is the
         // same to us as a file that is not there, and saying "not found" about
@@ -193,46 +199,100 @@ pub async fn run(
     let mut child = cmd
         .spawn()
         .map_err(|e| anyhow::anyhow!("could not start it: {e}"))?;
+    // From here on, a run that is DROPPED — a cancelled script, whose caller
+    // stops polling this future — takes the whole group with it. `kill_on_drop`
+    // alone stops only the interpreter, and whatever it started kept running
+    // and kept the output pipes open, so the cancelled run's reader waited on
+    // them for as long as that took.
+    let mut group = Group(child.id());
 
-    if lang.is_some() {
-        use tokio::io::AsyncWriteExt;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(source.as_bytes()).await?;
-            // Closing stdin is what tells the interpreter the script is over.
-            drop(stdin);
+    // The body is written from its own task, inside the timeout rather than
+    // before it: an interpreter that does not read its stdin, with a body
+    // larger than the pipe, would otherwise block here with no limit at all.
+    let feeding = match child.stdin.take() {
+        Some(mut stdin) if lang.is_some() => {
+            let body = source.as_bytes().to_vec();
+            Some(Tasks(vec![tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                // A child that exits without reading gives a broken pipe here,
+                // and its exit status is the thing to report, not that.
+                let _ = stdin.write_all(&body).await;
+                // Dropping stdin is what tells the interpreter the script is over.
+            })]))
         }
-    } else {
-        drop(child.stdin.take());
-    }
+        _ => None,
+    };
 
-    let mut tasks = Vec::new();
+    let mut tasks = Tasks(Vec::new());
     if let Some(o) = child.stdout.take() {
-        tasks.push(pump(o, "stdout", out.clone()));
+        tasks.0.push(pump(o, "stdout", out.clone()));
     }
     if let Some(e) = child.stderr.take() {
-        tasks.push(pump(e, "stderr", out.clone()));
+        tasks.0.push(pump(e, "stderr", out.clone()));
     }
 
-    let pid = child.id();
     let waited = tokio::time::timeout(timeout, child.wait()).await;
     let (code, timed_out) = match waited {
-        Ok(status) => (status?.code(), false),
+        Ok(status) => {
+            // Reaped: the pid may be reused from now on, so the group is no
+            // longer ours to signal. What it left running in the background is
+            // the script's business.
+            group.0 = None;
+            (status?.code(), false)
+        }
         Err(_) => {
-            kill_group(pid);
+            group.kill();
             let _ = child.kill().await;
             (None, true)
         }
     };
+    drop(feeding);
     // Drain what the pipes still hold BEFORE reporting the end: output written
-    // just before exiting is usually the reason for the exit.
-    for t in tasks {
-        let _ = t.await;
-    }
+    // just before exiting is usually the reason for the exit. But only for a
+    // while: something the script started in the background — or something
+    // that left the group — can hold the pipes open for ever, and a hook that
+    // has EXITED must not keep a connection waiting on its grandchildren.
+    let _ = tokio::time::timeout(DRAIN, async {
+        for t in tasks.0.iter_mut() {
+            let _ = t.await;
+        }
+    })
+    .await;
+    drop(tasks);
     Ok(Outcome {
         code,
         ms: started.elapsed().as_millis() as u64,
         timed_out,
     })
+}
+
+/// How long the output pipes are read after the process itself has ended.
+const DRAIN: Duration = Duration::from_secs(2);
+
+/// The process group of a running child, killed when this is dropped.
+struct Group(Option<u32>);
+
+impl Group {
+    fn kill(&mut self) {
+        kill_group(self.0.take());
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Spawned tasks that must not outlive the run that started them.
+struct Tasks(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for Tasks {
+    fn drop(&mut self) {
+        for t in &self.0 {
+            t.abort();
+        }
+    }
 }
 
 /// Kill the whole process group this child leads.
@@ -259,8 +319,24 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(r).lines();
-        while let Ok(Some(text)) = lines.next_line().await {
+        // Bytes, decoded lossily, not `lines()`: one line that is not UTF-8
+        // made `next_line` fail, the pump stopped reading, and the child then
+        // blocked on a full pipe until its timeout killed it.
+        let mut r = BufReader::new(r);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match r.read_until(b'\n', &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if buf.last() == Some(&b'\n') {
+                buf.pop();
+                if buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+            }
+            let text = String::from_utf8_lossy(&buf).into_owned();
             if out.send(Line { stream, text }).is_err() {
                 break;
             }
@@ -400,6 +476,55 @@ mod tests {
 
     /// Output written just before exiting is usually the reason for the exit,
     /// so the pipes are drained before the end is reported.
+    /// A CANCELLED run — its future dropped — stops what the script started,
+    /// not only the interpreter. Proved by the grandchild's marker file: it
+    /// would be written two seconds later if the grandchild had survived.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_run_stops_the_whole_group() {
+        let dir = std::env::temp_dir().join(format!("lode-runner-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("survived");
+        let _ = std::fs::remove_file(&marker);
+        let script = format!("(sleep 2; touch '{}') & wait", marker.display());
+        let (tx, _rx) = sink();
+        let env = BTreeMap::new();
+        let running = run(Some(Lang::Bash), &script, &env, Duration::from_secs(30), tx);
+        let _ = tokio::time::timeout(Duration::from_millis(500), running).await;
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(!marker.exists(), "the script's child outlived the cancel");
+    }
+
+    /// Output that is not UTF-8 is passed on lossily, and the lines after it
+    /// still arrive — the pump used to stop at the first bad byte.
+    #[tokio::test]
+    async fn a_line_that_is_not_utf8_does_not_stop_the_output() {
+        let (tx, rx) = sink();
+        let o = run(None, "printf 'a\\377b\\nafter\\n'", &BTreeMap::new(), Duration::from_secs(5), tx)
+            .await
+            .unwrap();
+        assert!(o.ok());
+        let got = collect(rx).await;
+        let texts: Vec<&str> = got.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(texts, ["a\u{fffd}b", "after"]);
+    }
+
+    /// A script that EXITS while something it started in the background
+    /// still holds stdout is reported as finished, after a short drain, not
+    /// when the background job ends.
+    #[tokio::test]
+    async fn an_exited_script_is_not_held_by_its_background_job() {
+        let (tx, rx) = sink();
+        let started = Instant::now();
+        let o = run(None, "echo hi; sleep 20 &", &BTreeMap::new(), Duration::from_secs(30), tx)
+            .await
+            .unwrap();
+        assert!(o.ok());
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        let got = collect(rx).await;
+        assert_eq!(got[0].1, "hi");
+    }
+
     #[tokio::test]
     async fn the_last_thing_written_before_exiting_is_not_lost() {
         let (tx, rx) = sink();
@@ -459,12 +584,10 @@ mod tests {
     #[test]
     fn a_missing_interpreter_names_what_was_looked_for() {
         // Nothing is on an empty PATH, so every language is missing.
-        let before = std::env::var_os("PATH");
-        std::env::set_var("PATH", "/nonexistent-for-this-test");
-        let e = Lang::Lua.interpreter().unwrap_err().to_string();
-        if let Some(p) = before {
-            std::env::set_var("PATH", p);
-        }
+        let e = Lang::Lua
+            .interpreter_on(Some("/nonexistent-for-this-test".into()))
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("lua"), "{e}");
         assert!(e.contains("luajit"), "the whole list, so the fix is obvious: {e}");
     }

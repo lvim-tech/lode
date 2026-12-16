@@ -456,10 +456,12 @@ mod tests {
     /// something that has none.
     #[test]
     fn it_declares_its_own_query_form() {
-        assert!(!META.caps.sql);
+        // Checked at compile time: `META` is a const.
+        const { assert!(!META.caps.sql) };
         assert_eq!(META.query_form.len(), 4);
         assert!(META.query_form.iter().any(|f| f.key == "key"));
         assert_eq!(META.time_filter, "");
-        assert!(!META.caps.edit);
+        // Checked at compile time: `META` is a const.
+        const { assert!(!META.caps.edit) };
     }
 }

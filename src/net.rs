@@ -16,6 +16,71 @@ use std::sync::Arc;
 
 use crate::spec::{ProxySpec, TlsSpec, TunnelSpec};
 
+/// How long reaching something may take before it is given up on: a TCP dial,
+/// a proxy's handshake, an SSH session's handshake and authentication, and (in
+/// the server) a driver's whole connect.
+///
+/// Without one an unreachable host is the operating system's two-minute SYN
+/// retry, shown as a spinner — and an SSH rebuild runs under the session lock,
+/// so one hung bastion stalled every connection riding on it. Thirty seconds by
+/// default, which a slow link still fits in; `LODE_CONNECT_TIMEOUT` (seconds)
+/// changes it, and `0` turns it off.
+pub fn connect_timeout() -> Option<std::time::Duration> {
+    match std::env::var("LODE_CONNECT_TIMEOUT").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(n) => Some(std::time::Duration::from_secs(n)),
+        None => Some(std::time::Duration::from_secs(30)),
+    }
+}
+
+/// `fut`, under [`connect_timeout`], with `what` naming it when time runs out.
+pub async fn within<T>(
+    what: impl std::fmt::Display,
+    fut: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    match connect_timeout() {
+        None => fut.await,
+        Some(limit) => tokio::time::timeout(limit, fut).await.unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "{what} timed out after {}s (LODE_CONNECT_TIMEOUT)",
+                limit.as_secs()
+            ))
+        }),
+    }
+}
+
+/// An SSH host key this engine recorded on first sight (trust on first use).
+///
+/// Learning one is silent at the SSH layer — the handshake has no one to ask —
+/// so it is queued here and the server says so on `daemon.log`, with the
+/// fingerprint, and in the audit log. A person who never looks gets the same
+/// connection as before; one who does can compare the fingerprint with the
+/// server's before trusting what it serves.
+#[derive(Debug, Clone)]
+pub struct LearnedKey {
+    pub host: String,
+    pub port: u16,
+    pub fingerprint: String,
+    pub algorithm: String,
+    pub file: String,
+}
+
+static LEARNED: std::sync::Mutex<Vec<LearnedKey>> = std::sync::Mutex::new(Vec::new());
+
+/// Every host key learned since the last call. Process-wide rather than per
+/// connection, because a tunnel also rebuilds its session in the background and
+/// a key learned there must still be told.
+pub fn take_learned_keys() -> Vec<LearnedKey> {
+    LEARNED.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+}
+
+#[cfg(feature = "tunnel")]
+fn note_learned(k: LearnedKey) {
+    if let Ok(mut q) = LEARNED.lock() {
+        q.push(k);
+    }
+}
+
 /// What a dial really went through, as a sentence for the audit log and the
 /// test stages. Assembled here because this is the only place that knows.
 fn path_words(proxy: Option<&ProxySpec>, tunnelled: bool) -> String {
@@ -70,10 +135,6 @@ impl NetContext {
         }
     }
 
-    pub fn proxy(&self) -> Option<&ProxySpec> {
-        self.proxy.as_ref()
-    }
-
     /// Open one TCP stream to `host:port`, through the proxy when there is one.
     ///
     /// Everything in this file that reaches the network goes through here, so
@@ -81,9 +142,14 @@ impl NetContext {
     pub async fn dial(&self, host: &str, port: u16) -> anyhow::Result<tokio::net::TcpStream> {
         match &self.proxy {
             Some(p) => crate::proxy::dial(p, host, port).await,
-            None => tokio::net::TcpStream::connect(format!("{host}:{port}"))
+            None => {
+                within(format!("reaching {host}:{port}"), async {
+                    tokio::net::TcpStream::connect(format!("{host}:{port}"))
+                        .await
+                        .map_err(|e| anyhow::anyhow!("cannot reach {host}:{port}: {e}"))
+                })
                 .await
-                .map_err(|e| anyhow::anyhow!("cannot reach {host}:{port}: {e}")),
+            }
         }
     }
 
@@ -429,6 +495,20 @@ mod tunnel {
         spec: &TunnelSpec,
         proxy: Option<&ProxySpec>,
     ) -> anyhow::Result<client::Handle<ClientHandler>> {
+        // The whole of it, dial to authenticated, under one limit: a server that
+        // accepts the TCP connection and then says nothing is as stuck as one
+        // that never answers, and a rebuild runs under the session lock.
+        super::within(
+            format!("the SSH connection to {}:{}", spec.host, spec.port),
+            connect_session_unbounded(spec, proxy),
+        )
+        .await
+    }
+
+    async fn connect_session_unbounded(
+        spec: &TunnelSpec,
+        proxy: Option<&ProxySpec>,
+    ) -> anyhow::Result<client::Handle<ClientHandler>> {
         let config = Arc::new(client_config());
         let handler = ClientHandler {
             host: spec.host.clone(),
@@ -650,29 +730,42 @@ mod tunnel {
         OtherType(PathBuf),
     }
 
-    /// Judge `key` against `files`, in order. A file that does not exist says nothing;
-    /// one that cannot be parsed is an error, because it may hold the entry that matters.
+    /// Judge `key` against `files`. A file that does not exist says nothing; one that
+    /// cannot be parsed is an error, because it may hold the entry that matters.
+    ///
+    /// A match ANYWHERE is `Known`, which is what OpenSSH does: it reads every
+    /// known_hosts file into one set and accepts the key if any entry is that key.
+    /// A host may legitimately have several keys of one algorithm recorded — a
+    /// rotated key next to the new one, a load balancer's members — and the first
+    /// version answered `Changed` at the first entry that differed, refusing a key
+    /// recorded two lines further down. `Changed` names the first file that holds
+    /// a same-algorithm key, because that is the entry somebody has to look at.
     pub(super) fn judge_host_key(
         host: &str,
         port: u16,
         key: &PublicKey,
         files: &[PathBuf],
     ) -> anyhow::Result<HostKey> {
-        let mut other = None;
+        let (mut other, mut changed) = (None, None);
         for file in files {
             let recorded = russh::keys::known_hosts::known_host_keys_path(host, port, file)
                 .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", file.display()))?;
             for (_, r) in recorded {
+                if r == *key {
+                    return Ok(HostKey::Known);
+                }
                 if r.algorithm() != key.algorithm() {
                     other.get_or_insert_with(|| file.clone());
-                } else if r == *key {
-                    return Ok(HostKey::Known);
                 } else {
-                    return Ok(HostKey::Changed(file.clone()));
+                    changed.get_or_insert_with(|| file.clone());
                 }
             }
         }
-        Ok(other.map_or(HostKey::New, HostKey::OtherType))
+        Ok(match (changed, other) {
+            (Some(file), _) => HostKey::Changed(file),
+            (None, Some(file)) => HostKey::OtherType(file),
+            (None, None) => HostKey::New,
+        })
     }
 
     /// Record a first-seen host in lode's own file, readable by this user only.
@@ -727,7 +820,17 @@ mod tunnel {
             let fp = key.fingerprint(Default::default());
             match judge_host_key(host, port, key, &files)? {
                 HostKey::Known => Ok(()),
-                HostKey::New => learn_host_key(host, port, key, &own),
+                HostKey::New => {
+                    learn_host_key(host, port, key, &own)?;
+                    super::note_learned(super::LearnedKey {
+                        host: host.to_string(),
+                        port,
+                        fingerprint: fp.to_string(),
+                        algorithm: key.algorithm().to_string(),
+                        file: own.display().to_string(),
+                    });
+                    Ok(())
+                }
                 HostKey::Changed(file) => Err(anyhow::anyhow!(
                     "REFUSED: the SSH host key of {host}:{port} has CHANGED and is now {fp}. This can mean \
                      someone is intercepting the connection. If the change is legitimate, remove the old \
@@ -838,6 +941,7 @@ mod tests {
 
         const ED_A: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKUFjeVXK4Y2lDE1irx1ht0/yHf5XnRaEJTuSJL1abeS";
         const ED_B: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBo8S47GNU4GU3MLLNM92rY0fIxgrFcQgu4sDhS0D+B2";
+        const ED_C: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG2SZ1s2NKOoJPK+aCbvAZGSS4hbqOESTShm7FOK06BT";
         const ECDSA: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBC+1VVBIR/he1PRt2y6ODtJilpgyoUUZ1YYsDon0OQQpROfzaFMV/+14bUeAnkFP7b1iYgm0n+gGAlV5D492J7g=";
 
         fn key(s: &str) -> PublicKey {
@@ -870,7 +974,7 @@ mod tests {
             let f = dir("changed").join("known_hosts");
             learn_host_key("bastion", 22, &key(ED_A), &f).unwrap();
             assert_eq!(
-                judge_host_key("bastion", 22, &key(ED_B), &[f.clone()]).unwrap(),
+                judge_host_key("bastion", 22, &key(ED_B), std::slice::from_ref(&f)).unwrap(),
                 HostKey::Changed(f)
             );
         }
@@ -880,7 +984,7 @@ mod tests {
             let f = dir("other").join("known_hosts");
             learn_host_key("bastion", 22, &key(ED_A), &f).unwrap();
             assert_eq!(
-                judge_host_key("bastion", 22, &key(ECDSA), &[f.clone()]).unwrap(),
+                judge_host_key("bastion", 22, &key(ECDSA), std::slice::from_ref(&f)).unwrap(),
                 HostKey::OtherType(f)
             );
         }
@@ -894,16 +998,36 @@ mod tests {
             assert_eq!(judge_host_key("bastion", 22, &key(ED_A), &[mine, own]).unwrap(), HostKey::Known);
         }
 
+        /// A match in ANY file is a match, the way OpenSSH reads its files: a
+        /// stale entry in `~/.ssh/known_hosts` does not refuse a key lode's own
+        /// file records. (This test used to assert the opposite.)
         #[test]
-        fn a_conflict_in_the_earlier_file_wins() {
+        fn a_match_in_a_later_file_outranks_a_conflict_in_an_earlier_one() {
             let d = dir("conflict");
             let (mine, own) = (d.join("mine"), d.join("own"));
             learn_host_key("bastion", 22, &key(ED_A), &mine).unwrap();
             learn_host_key("bastion", 22, &key(ED_B), &own).unwrap();
             assert_eq!(
-                judge_host_key("bastion", 22, &key(ED_B), &[mine.clone(), own]).unwrap(),
+                judge_host_key("bastion", 22, &key(ED_B), &[mine.clone(), own.clone()]).unwrap(),
+                HostKey::Known
+            );
+            // A key in neither is Changed, and the earlier file is the one named.
+            assert_eq!(
+                judge_host_key("bastion", 22, &key(ED_C), &[mine.clone(), own]).unwrap(),
                 HostKey::Changed(mine)
             );
+        }
+
+        /// Two keys of one algorithm for one host, in one file: either is Known.
+        #[test]
+        fn any_of_several_recorded_keys_is_known() {
+            let f = dir("several").join("known_hosts");
+            learn_host_key("bastion", 22, &key(ED_A), &f).unwrap();
+            learn_host_key("bastion", 22, &key(ED_B), &f).unwrap();
+            let files = [f.clone()];
+            assert_eq!(judge_host_key("bastion", 22, &key(ED_A), &files).unwrap(), HostKey::Known);
+            assert_eq!(judge_host_key("bastion", 22, &key(ED_B), &files).unwrap(), HostKey::Known);
+            assert_eq!(judge_host_key("bastion", 22, &key(ED_C), &files).unwrap(), HostKey::Changed(f));
         }
 
         #[test]

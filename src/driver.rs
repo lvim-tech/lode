@@ -102,6 +102,39 @@ pub fn default_sql_changes_schema(statement: &str) -> bool {
 /// cost of being wrong runs one way only — refusing a read somebody wanted is
 /// an annoyance, and allowing a write they forbade is the thing read-only
 /// exists to stop.
+/// The statement an `EXPLAIN ANALYZE` RUNS, or `None`.
+///
+/// A plain EXPLAIN only plans, and is a read. With ANALYZE (postgres, mysql
+/// 8, duckdb; `ANALYSE` too) the statement is EXECUTED to time it — an
+/// `EXPLAIN ANALYZE DELETE FROM t` deletes every row — so it has to be judged
+/// as the statement it runs, not as the word in front of it. Reading only the
+/// first word let one through a read-only connection.
+pub fn explain_runs(statement: &str) -> Option<&str> {
+    let lower = statement.to_ascii_lowercase();
+    let t = lower.trim_start();
+    if !t.starts_with("explain") {
+        return None;
+    }
+    let offset = statement.len() - t.len();
+    const VERBS: &[&str] = &[
+        "select", "with", "insert", "update", "delete", "merge", "create", "drop", "alter",
+        "truncate", "copy", "values", "table", "execute", "replace", "upsert", "call",
+    ];
+    // The first verb after the options is where the explained statement starts.
+    let mut at = None;
+    let mut pos = 0;
+    for w in t.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',') {
+        if pos > 0 && VERBS.contains(&w) {
+            at = Some(pos);
+            break;
+        }
+        pos += w.len() + 1;
+    }
+    let at = at?;
+    let options = &t[..at.min(t.len())];
+    (options.contains("analyze") || options.contains("analyse")).then(|| &statement[offset + at..])
+}
+
 pub fn default_sql_writes(statement: &str) -> bool {
     let cleaned: String = statement
         .lines()
@@ -123,12 +156,31 @@ pub fn default_sql_writes(statement: &str) -> bool {
             if first == "pragma" {
                 return s.contains('=');
             }
+            if let Some(inner) = explain_runs(s) {
+                return default_sql_writes(inner);
+            }
             !matches!(
                 first.as_str(),
                 "select" | "with" | "show" | "describe" | "desc" | "explain" | "values" | "table"
                     | "use"
             )
         })
+}
+
+#[cfg(test)]
+mod explain_tests {
+    use super::*;
+
+    #[test]
+    fn explain_analyze_is_judged_as_what_it_runs() {
+        assert!(!default_sql_writes("EXPLAIN DELETE FROM t"), "a plain EXPLAIN only plans");
+        assert!(default_sql_writes("EXPLAIN ANALYZE DELETE FROM t"));
+        assert!(default_sql_writes("explain (analyze, buffers) update t set a = 1"));
+        assert!(!default_sql_writes("EXPLAIN ANALYZE SELECT * FROM t"));
+        assert!(default_sql_classify("EXPLAIN ANALYZE DELETE FROM t").is_some());
+        assert!(default_sql_classify("EXPLAIN DELETE FROM t").is_none());
+        assert!(default_sql_classify("EXPLAIN ANALYSE TRUNCATE t").is_some());
+    }
 }
 
 #[cfg(test)]
@@ -186,6 +238,9 @@ mod writes_tests {
 /// has to do is never stay silent about `DELETE FROM t`, and never cry wolf so
 /// often that the confirmation becomes a reflex.
 pub fn default_sql_classify(statement: &str) -> Option<String> {
+    if let Some(inner) = explain_runs(statement) {
+        return default_sql_classify(inner).map(|why| format!("EXPLAIN ANALYZE runs the statement — {why}"));
+    }
     // Strip line comments before looking, so a commented-out WHERE is not read
     // as one and a verb below a comment line is still the verb.
     let cleaned: String = statement
@@ -370,6 +425,25 @@ pub trait Connection: Send {
         None
     }
 
+    /// Whether a running statement on this connection can be stopped by
+    /// DROPPING its future, for a driver with no `cancel_token`.
+    ///
+    /// True only where dropping mid-statement leaves the connection usable:
+    /// an HTTP request (the next one is a new request), a multiplexed command
+    /// (the reply to a dropped request is discarded by the client), a driver
+    /// whose operations are documented as cancellation-safe. FALSE where the
+    /// wire would be left mid-message — a TDS stream, a synchronous client on
+    /// a blocking thread, a child process answering by order — because a
+    /// "cancelled" statement that leaves the connection broken is worse than
+    /// one that runs to its end.
+    ///
+    /// Stopping a statement this way stops the ENGINE waiting for it; whether
+    /// the server goes on working on it is the server's business, which is why
+    /// a protocol-level `cancel_token` is preferred wherever there is one.
+    fn cancel_by_drop(&self) -> bool {
+        false
+    }
+
     /// Whether the link to the server is ENCRYPTED (native TLS negotiated, or the
     /// connection rides an SSH tunnel). Surfaced to the client so an unencrypted
     /// link is never silently accepted. Default false (embedded/local engines).
@@ -410,6 +484,13 @@ pub trait ResultStream: Send {
 
     /// Pull up to `n` more rows. `Ok(None)` once the stream is exhausted.
     async fn next_page(&mut self, n: usize) -> anyhow::Result<Option<Vec<Vec<Value>>>>;
+
+    /// Set when the driver stopped reading this result at the engine's memory
+    /// budget (`drivers::buffered::RowBudget`): what to tell a person instead
+    /// of a total. `None` — the result is whole.
+    fn truncated(&self) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(test)]

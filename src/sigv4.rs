@@ -209,15 +209,6 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// Now, as AWS wants it.
-pub fn amz_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    amz_date(secs)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

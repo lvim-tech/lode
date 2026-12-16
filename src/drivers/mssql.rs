@@ -9,7 +9,8 @@
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use tiberius::{AuthMethod, Client, Config};
+use futures_util::TryStreamExt as _;
+use tiberius::{AuthMethod, Client, Config, QueryItem};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
@@ -330,29 +331,63 @@ impl MssqlConnection {
     }
 
     async fn run(&mut self, sql: &str) -> anyhow::Result<(Vec<Column>, Vec<Vec<Value>>)> {
-        let stream = self.client.query(sql, &[]).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-        // A multi-statement buffer produces several result sets (all statements DO run); `into_first_result`
-        // showed only the first. Take the LAST non-empty result set so a trailing SELECT after some DML is
-        // what the grid displays.
-        let results = stream.into_results().await.map_err(|e| anyhow::anyhow!("{e}"))?;
-        let rows = results.into_iter().rev().find(|r| !r.is_empty()).unwrap_or_default();
-        let mut columns = Vec::new();
-        if let Some(r0) = rows.first() {
-            columns = r0
-                .columns()
-                .iter()
-                .map(|c| Column {
-                    name: c.name().to_string(),
-                    type_name: format!("{:?}", c.column_type()),
-                })
-                .collect();
+        let (columns, rows, _) = self.run_within(sql, super::buffered::RowBudget::of_bytes(None)).await?;
+        Ok((columns, rows))
+    }
+
+    /// `run`, keeping no more of a result set than `budget` allows.
+    ///
+    /// Rows are converted as they ARRIVE: `into_results` held every result set
+    /// in full before a single cell was rendered, with no limit. The stream is
+    /// still read to its end — TDS needs it consumed before the connection can
+    /// be used again — but rows past the budget are not kept.
+    ///
+    /// A multi-statement buffer produces several result sets (all statements
+    /// DO run); the LAST non-empty one is what is shown, so a trailing SELECT
+    /// after some DML is what the grid displays. Each set gets its own budget,
+    /// and the one shown carries its own.
+    async fn run_within(
+        &mut self,
+        sql: &str,
+        budget: super::buffered::RowBudget,
+    ) -> anyhow::Result<(Vec<Column>, Vec<Vec<Value>>, super::buffered::RowBudget)> {
+        let limit = budget.bytes();
+        let mut stream = self.client.query(sql, &[]).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut shown: (Vec<Column>, Vec<Vec<Value>>, super::buffered::RowBudget) = (Vec::new(), Vec::new(), budget);
+        let mut cols: Vec<Column> = Vec::new();
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        let mut cur = super::buffered::RowBudget::of_bytes(limit);
+        while let Some(item) = stream.try_next().await.map_err(|e| anyhow::anyhow!("{e}"))? {
+            match item {
+                QueryItem::Metadata(meta) => {
+                    if !rows.is_empty() {
+                        shown = (std::mem::take(&mut cols), std::mem::take(&mut rows), cur);
+                    }
+                    cur = super::buffered::RowBudget::of_bytes(limit);
+                    cols = meta
+                        .columns()
+                        .iter()
+                        .map(|c| Column {
+                            name: c.name().to_string(),
+                            type_name: format!("{:?}", c.column_type()),
+                        })
+                        .collect();
+                }
+                QueryItem::Row(r) => {
+                    if cur.is_cut() {
+                        continue;
+                    }
+                    let row: Vec<Value> = (0..cols.len()).map(|i| render_cell(&r, i)).collect();
+                    if cur.take(&row) {
+                        rows.push(row);
+                    }
+                }
+            }
         }
-        let ncol = columns.len();
-        let out = rows
-            .iter()
-            .map(|r| (0..ncol).map(|i| render_cell(r, i)).collect())
-            .collect();
-        Ok((columns, out))
+        if !rows.is_empty() {
+            shown = (cols, rows, cur);
+        }
+        Ok(shown)
     }
 }
 
@@ -563,8 +598,8 @@ impl Connection for MssqlConnection {
     }
 
     async fn execute(&mut self, stmt: &str) -> anyhow::Result<Box<dyn ResultStream>> {
-        let (columns, rows) = self.run(stmt).await?;
-        Ok(Box::new(super::buffered::BufferedStream::new(columns, rows, None)))
+        let (columns, rows, budget) = self.run_within(stmt, super::buffered::RowBudget::new()).await?;
+        Ok(Box::new(super::buffered::BufferedStream::new(columns, rows, None).cut(&budget)))
     }
 
     fn encrypted(&self) -> bool {

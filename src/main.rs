@@ -17,6 +17,7 @@ mod audit;
 mod dashboard;
 mod driver;
 mod drivers;
+mod dsn;
 mod external;
 mod mcp;
 mod net;
@@ -96,9 +97,19 @@ async fn main() {
         return;
     }
 
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let line = line.trim();
+    // Bytes, not `lines()`: a line that is not UTF-8 makes `next_line` return an
+    // error, and the loop below would take that for EOF and shut the engine
+    // down under its client. Lossy decoding turns it into a malformed request.
+    let mut input = BufReader::new(tokio::io::stdin());
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match input.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let line = text.trim();
         if line.is_empty() {
             continue;
         }
@@ -109,9 +120,14 @@ async fn main() {
                     server.handle(req).await;
                 });
             }
-            Err(_) => {
-                // A malformed line has no id to correlate a response to; ignore it
-                // rather than guessing (the Lua side only sends well-formed JSON).
+            Err(e) => {
+                // Answer it if it carries an id — a client waiting on that id
+                // would otherwise wait forever. Without one there is nobody to
+                // correlate a response to, so it goes to stderr only.
+                match rpc::reject_malformed(line, &e.to_string()) {
+                    Some(reply) => server.send_line(reply),
+                    None => eprintln!("loded: ignored a malformed line: {e}"),
+                }
             }
         }
     }

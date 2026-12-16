@@ -349,7 +349,11 @@ impl Connection for FirebirdConnection {
 
     async fn execute(&mut self, stmt: &str) -> anyhow::Result<Box<dyn ResultStream>> {
         let (columns, rows) = self.run(stmt.to_string()).await?;
-        Ok(Box::new(super::buffered::BufferedStream::new(columns, rows, None)))
+        // The client library hands the result over whole; the engine keeps
+        // only what fits its budget, and says so.
+        let mut budget = super::buffered::RowBudget::new();
+        let rows = budget.keep(rows);
+        Ok(Box::new(super::buffered::BufferedStream::new(columns, rows, None).cut(&budget)))
     }
 
     async fn close(self: Box<Self>) -> anyhow::Result<()> {

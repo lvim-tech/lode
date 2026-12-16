@@ -134,6 +134,18 @@ report "drivers" "$(printf '%s' "$HELLO" | jq -r '[.result.drivers[].kind] | joi
 check "sqlite is registered" \
     "$(printf '%s' "$HELLO" | jq -r '[.result.drivers[].kind] | index("sqlite") != null')" "true"
 
+# ── 1b. a malformed line (proto 29) ──────────────────────────────────────────
+# A line that is not UTF-8 must not end the engine (it used to: the reader took
+# the decode error for EOF), and a request that does not decode but carries an
+# id is answered instead of left waiting. Everything after this proves the
+# engine is still there.
+printf '\377\n' >&3
+send '{"id":9001,"method":7}'
+BAD=$(await '.id == 9001') || BAD='{}'
+check "malformed request answered" "$(printf '%s' "$BAD" | jq -r '.ok')" "false"
+check "malformed says so" \
+    "$(printf '%s' "$BAD" | jq -r '.error | startswith("malformed request")')" "true"
+
 # ── 2. connect to the throwaway file ─────────────────────────────────────────
 send "{\"id\":2,\"method\":\"conn.connect\",\"params\":{\"driver\":\"sqlite\",\"params\":{\"file\":\"$DB\"}}}"
 CONN=$(await '.id == 2')

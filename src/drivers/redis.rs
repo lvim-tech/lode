@@ -72,7 +72,7 @@ const META: DriverMeta = DriverMeta {
     caps: Caps {
         sql: false,
         schemas: true,
-        cancel: false,
+        cancel: true, // by dropping the command (`cancel_by_drop`)
         tls: true,
         tunnel: true,
         multi_db: true,
@@ -85,7 +85,10 @@ const META: DriverMeta = DriverMeta {
         // INFO — a read. Unverified here.
         metrics: true,
     },
-    hint: "KEYS *",
+    // SCAN, not KEYS: the example is what a person runs first, and `KEYS *`
+    // walks the whole keyspace in one blocking call — on a production server,
+    // every other client waits for it.
+    hint: "SCAN 0 COUNT 100",
     browse: "TYPE {name}",
     browse_by_kind: BROWSE_BY_KIND,
     // A key is not a table. What "how many" means depends on what the key
@@ -477,11 +480,45 @@ fn shape_columns(kind: &str) -> Vec<Column> {
 ///
 /// It goes out as an ARGUMENT, not as text in a command line, so there is
 /// nothing for it to be injected into.
-fn arg_of(v: &serde_json::Value) -> String {
-    match super::rowsql::bind_of(&crate::spec::value_from_json(v)) {
-        super::rowsql::Bind::Null => String::new(),
-        super::rowsql::Bind::Text(s) => s,
-        super::rowsql::Bind::Bytes(raw) => String::from_utf8_lossy(&raw).into_owned(),
+///
+/// BYTES, not text. A hash field or a value that is not UTF-8 reaches the grid
+/// as `{ b64, len }`; turned back into a lossy string here, it went out with
+/// replacement characters in it and named a field that does not exist.
+fn arg_of(v: &serde_json::Value) -> Arg {
+    Arg(match super::rowsql::bind_of(&crate::spec::value_from_json(v)) {
+        super::rowsql::Bind::Null => Vec::new(),
+        super::rowsql::Bind::Text(s) => s.into_bytes(),
+        super::rowsql::Bind::Bytes(raw) => raw,
+    })
+}
+
+/// One argument of a Redis command, as the bytes that go on the wire. Shown
+/// (in a statement for the log, in a test) as text, lossily — showing is the
+/// only place where lossy is harmless.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Arg(Vec<u8>);
+
+impl From<&str> for Arg {
+    fn from(s: &str) -> Arg {
+        Arg(s.as_bytes().to_vec())
+    }
+}
+
+impl From<String> for Arg {
+    fn from(s: String) -> Arg {
+        Arg(s.into_bytes())
+    }
+}
+
+impl std::fmt::Display for Arg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&String::from_utf8_lossy(&self.0))
+    }
+}
+
+impl PartialEq<&str> for Arg {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == other.as_bytes()
     }
 }
 
@@ -490,7 +527,7 @@ fn arg_of(v: &serde_json::Value) -> String {
 /// The shown line carries `?` where a value goes: an argument never appears in
 /// the audit log, which is the same promise the SQL drivers keep by binding
 /// their parameters.
-fn row_command(kind: &str, key: &str, plan: &RowPlan) -> anyhow::Result<(Vec<String>, String)> {
+fn row_command(kind: &str, key: &str, plan: &RowPlan) -> anyhow::Result<(Vec<Arg>, String)> {
     let sh = shape_of(kind).ok_or_else(|| {
         anyhow::anyhow!("a {kind} key has no rows this driver knows how to address")
     })?;
@@ -500,10 +537,10 @@ fn row_command(kind: &str, key: &str, plan: &RowPlan) -> anyhow::Result<(Vec<Str
     // `set`, which is where a client puts the whole of a new row.
     if plan.mode()? == crate::spec::RowMode::Insert {
         let verb = sh.add.ok_or_else(|| anyhow::anyhow!("{}", sh.add_note))?;
-        let given = |column: &str| -> Option<String> {
+        let given = |column: &str| -> Option<Arg> {
             plan.set.iter().find(|(c, _)| c == column).map(|(_, v)| arg_of(v))
         };
-        let need = |column: &str| -> anyhow::Result<String> {
+        let need = |column: &str| -> anyhow::Result<Arg> {
             given(column).ok_or_else(|| {
                 anyhow::anyhow!("a new row in a {kind} key needs its {column}")
             })
@@ -515,7 +552,7 @@ fn row_command(kind: &str, key: &str, plan: &RowPlan) -> anyhow::Result<(Vec<Str
                 let field = need(sh.key)?;
                 let value = need("value")?;
                 Ok((
-                    vec![verb.to_string(), key.to_string(), field.clone(), value],
+                    vec![verb.into(), key.into(), field.clone(), value],
                     format!("HSETNX {key} {field} ?"),
                 ))
             }
@@ -531,7 +568,7 @@ fn row_command(kind: &str, key: &str, plan: &RowPlan) -> anyhow::Result<(Vec<Str
                 }
                 let value = need("value")?;
                 Ok((
-                    vec![verb.to_string(), key.to_string(), value],
+                    vec![verb.into(), key.into(), value],
                     format!("RPUSH {key} ?"),
                 ))
             }
@@ -540,7 +577,7 @@ fn row_command(kind: &str, key: &str, plan: &RowPlan) -> anyhow::Result<(Vec<Str
             "SADD" => {
                 let member = need(sh.key)?;
                 Ok((
-                    vec![verb.to_string(), key.to_string(), member.clone()],
+                    vec![verb.into(), key.into(), member.clone()],
                     format!("SADD {key} {member}"),
                 ))
             }
@@ -551,9 +588,9 @@ fn row_command(kind: &str, key: &str, plan: &RowPlan) -> anyhow::Result<(Vec<Str
                 let score = need("score")?;
                 Ok((
                     vec![
-                        "ZADD".to_string(),
-                        key.to_string(),
-                        "NX".to_string(),
+                        "ZADD".into(),
+                        key.into(),
+                        "NX".into(),
                         score,
                         member.clone(),
                     ],
@@ -576,11 +613,11 @@ fn row_command(kind: &str, key: &str, plan: &RowPlan) -> anyhow::Result<(Vec<Str
         // DEL takes the key itself; everything else takes the key and then
         // what inside it to remove.
         let argv = if verb == "DEL" {
-            vec![verb.to_string(), key.to_string()]
+            vec![verb.into(), key.into()]
         } else {
-            vec![verb.to_string(), key.to_string(), addr.clone()]
+            vec![verb.into(), key.into(), addr.clone()]
         };
-        let shown = argv.join(" ");
+        let shown = argv.iter().map(Arg::to_string).collect::<Vec<_>>().join(" ");
         return Ok((argv, shown));
     }
 
@@ -598,18 +635,18 @@ fn row_command(kind: &str, key: &str, plan: &RowPlan) -> anyhow::Result<(Vec<Str
     let (argv, shown) = match verb {
         // SET key value
         "SET" => (
-            vec![verb.to_string(), key.to_string(), value],
+            vec![verb.into(), key.into(), value],
             format!("SET {key} ?"),
         ),
         // HSET key field value / LSET key index value
         "HSET" | "LSET" => (
-            vec![verb.to_string(), key.to_string(), addr.clone(), value],
+            vec![verb.into(), key.into(), addr.clone(), value],
             format!("{verb} {key} {addr} ?"),
         ),
         // ZADD key score member — the score is the value and the member is the
         // address, so this one is the other way round.
         "ZADD" => (
-            vec![verb.to_string(), key.to_string(), value, addr.clone()],
+            vec![verb.into(), key.into(), value, addr.clone()],
             format!("ZADD {key} ? {addr}"),
         ),
         other => anyhow::bail!("{other} is not a write this driver builds"),
@@ -617,26 +654,108 @@ fn row_command(kind: &str, key: &str, plan: &RowPlan) -> anyhow::Result<(Vec<Str
     Ok((argv, shown))
 }
 
-/// Tokenise a Redis command line (double-quote aware).
-fn tokenize(line: &str) -> Vec<String> {
+/// Tokenise a Redis command line the way `redis-cli` does (its
+/// `sdssplitargs`): double quotes with `\n \r \t \b \a \\ \" \xHH` escapes,
+/// single quotes with only `\'`, and an EMPTY quoted argument kept as one.
+///
+/// The first version knew only double quotes, without escapes, and dropped an
+/// empty token: `SET k ""` lost its value and became a two-argument SET the
+/// server refused, and `'it''s'`-style single quotes went through as text.
+/// An unbalanced quote is an error rather than a guess, as in redis-cli.
+fn tokenize(line: &str) -> anyhow::Result<Vec<Arg>> {
+    let b = line.as_bytes();
     let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut in_q = false;
-    for ch in line.trim().chars() {
-        match ch {
-            '"' => in_q = !in_q,
-            c if c.is_whitespace() && !in_q => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
+    let mut i = 0;
+    loop {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() {
+            return Ok(out);
+        }
+        let mut cur = Vec::new();
+        let (mut dq, mut sq) = (false, false);
+        loop {
+            if dq {
+                match b.get(i) {
+                    None => anyhow::bail!("unbalanced double quote"),
+                    Some(b'\\') if i + 3 < b.len() && b[i + 1] == b'x' => {
+                        let hex = std::str::from_utf8(&b[i + 2..i + 4]).ok();
+                        match hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                            Some(v) => {
+                                cur.push(v);
+                                i += 4;
+                            }
+                            None => {
+                                cur.push(b'\\');
+                                i += 1;
+                            }
+                        }
+                    }
+                    Some(b'\\') if i + 1 < b.len() => {
+                        cur.push(match b[i + 1] {
+                            b'n' => b'\n',
+                            b'r' => b'\r',
+                            b't' => b'\t',
+                            b'b' => 0x08,
+                            b'a' => 0x07,
+                            c => c,
+                        });
+                        i += 2;
+                    }
+                    Some(b'"') => {
+                        // A closing quote must end the argument.
+                        if b.get(i + 1).is_some_and(|c| !c.is_ascii_whitespace()) {
+                            anyhow::bail!("a closing quote must be followed by a space");
+                        }
+                        i += 1;
+                        break;
+                    }
+                    Some(&c) => {
+                        cur.push(c);
+                        i += 1;
+                    }
+                }
+            } else if sq {
+                match b.get(i) {
+                    None => anyhow::bail!("unbalanced single quote"),
+                    Some(b'\\') if b.get(i + 1) == Some(&b'\'') => {
+                        cur.push(b'\'');
+                        i += 2;
+                    }
+                    Some(b'\'') => {
+                        if b.get(i + 1).is_some_and(|c| !c.is_ascii_whitespace()) {
+                            anyhow::bail!("a closing quote must be followed by a space");
+                        }
+                        i += 1;
+                        break;
+                    }
+                    Some(&c) => {
+                        cur.push(c);
+                        i += 1;
+                    }
+                }
+            } else {
+                match b.get(i) {
+                    None => break,
+                    Some(c) if c.is_ascii_whitespace() => break,
+                    Some(b'"') => {
+                        dq = true;
+                        i += 1;
+                    }
+                    Some(b'\'') => {
+                        sq = true;
+                        i += 1;
+                    }
+                    Some(&c) => {
+                        cur.push(c);
+                        i += 1;
+                    }
                 }
             }
-            c => cur.push(c),
         }
+        out.push(Arg(cur));
     }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
 }
 
 impl RedisConnection {
@@ -652,12 +771,19 @@ impl RedisConnection {
     }
 
     async fn command(&self, tokens: &[String]) -> anyhow::Result<RValue> {
+        let args: Vec<Arg> = tokens.iter().map(|t| Arg::from(t.as_str())).collect();
+        self.command_args(&args).await
+    }
+
+    /// A command whose arguments are bytes — what a typed line and a row edit
+    /// send, so a binary field name goes out as itself.
+    async fn command_args(&self, tokens: &[Arg]) -> anyhow::Result<RValue> {
         if tokens.is_empty() {
             return Err(anyhow::anyhow!("empty command"));
         }
-        let mut c = redis::cmd(&tokens[0]);
+        let mut c = redis::cmd(&String::from_utf8_lossy(&tokens[0].0));
         for a in &tokens[1..] {
-            c.arg(a);
+            c.arg(&a.0[..]);
         }
         let mut con = self.con.clone();
         c.query_async(&mut con).await.map_err(|e| anyhow::anyhow!("{e}"))
@@ -798,6 +924,11 @@ fn render(v: RValue) -> (Vec<Column>, Vec<Vec<Value>>) {
 
 #[async_trait]
 impl Connection for RedisConnection {
+    /// Stopped by dropping the statement: a multiplexed connection: the reply to a dropped command is discarded by the client.
+    fn cancel_by_drop(&self) -> bool {
+        true
+    }
+
     async fn databases(&mut self) -> anyhow::Result<Vec<String>> {
         // CONFIG GET databases → ["databases", "16"].
         let reply = self
@@ -993,17 +1124,16 @@ impl Connection for RedisConnection {
         // UNVERIFIED: written from the documented shape of INFO, not run against
         // a server — there is none here, and the one in reach is somebody's.
         let reply = self.command(&["INFO".to_string()]).await?;
-        let text = match render(reply) {
-            (_, rows) => rows
-                .into_iter()
-                .flatten()
-                .map(|v| match v {
-                    Value::Text(s) => s,
-                    other => format!("{other:?}"),
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        };
+        let (_, rows) = render(reply);
+        let text = rows
+            .into_iter()
+            .flatten()
+            .map(|v| match v {
+                Value::Text(s) => s,
+                other => format!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         // Only the fields worth a panel. INFO returns well over a hundred, and a
         // panel of a hundred numbers is a panel nobody reads.
         const WANTED: &[(&str, &str, &str)] = &[
@@ -1024,7 +1154,7 @@ impl Connection for RedisConnection {
         let mut out = Vec::new();
         for (group, name, field) in WANTED {
             if let Some(line) = text.lines().find(|l| l.starts_with(&format!("{field}:"))) {
-                let value = line.splitn(2, ':').nth(1).unwrap_or("").trim().to_string();
+                let value = line.split_once(':').map_or("", |x| x.1).trim().to_string();
                 if !value.is_empty() {
                     out.push(Metric { group, name, value });
                 }
@@ -1060,8 +1190,8 @@ impl Connection for RedisConnection {
         // RPUSH answers with the list's new LENGTH; every other add answers 1
         // for "added" and 0 for "it was already there", which is a refusal and
         // has to be said rather than counted as a write.
-        let refuses = argv.first().map(String::as_str) != Some("RPUSH");
-        let reply = self.command(&argv).await?;
+        let refuses = argv.first().is_none_or(|a| *a != "RPUSH");
+        let reply = self.command_args(&argv).await?;
         // A removal says HOW MANY it removed, and zero means the row was
         // already gone — which is not a failure and is not a success either.
         let affected = match reply {
@@ -1090,13 +1220,15 @@ impl Connection for RedisConnection {
     }
 
     async fn execute(&mut self, stmt: &str) -> anyhow::Result<Box<dyn ResultStream>> {
-        let tokens = tokenize(stmt);
+        let args = tokenize(stmt)?;
+        // The browse renderer reads the verb and the key name as text.
+        let tokens: Vec<String> = args.iter().map(Arg::to_string).collect();
         // Redis has no parse stage of its own — the server answers — so a
         // statement in the wrong language comes back as the server's complaint.
         // "unknown command" is the server saying exactly that, and it is the one
         // case worth answering with what this driver does take. Any other error
         // is a real Redis error and is passed through untouched.
-        let reply = self.command(&tokens).await.map_err(|e| {
+        let reply = self.command_args(&args).await.map_err(|e| {
             let msg = e.to_string();
             if msg.to_ascii_lowercase().contains("unknown command") {
                 anyhow::anyhow!("{msg}\nRedis takes a command, for example: {}", META.hint)
@@ -1179,6 +1311,33 @@ mod tests {
 #[cfg(test)]
 mod row_tests {
     use super::*;
+
+    fn words(line: &str) -> Vec<Vec<u8>> {
+        tokenize(line).unwrap().into_iter().map(|a| a.0).collect()
+    }
+
+    /// The redis-cli rules: an empty quoted argument is an argument, single
+    /// quotes quote, and the escapes inside double quotes are read.
+    #[test]
+    fn a_command_line_is_split_the_way_redis_cli_splits_it() {
+        assert_eq!(words(r#"SET k """#), vec![b"SET".to_vec(), b"k".to_vec(), b"".to_vec()]);
+        assert_eq!(words("SET k 'a b'"), vec![b"SET".to_vec(), b"k".to_vec(), b"a b".to_vec()]);
+        assert_eq!(words(r"SET k 'it\'s'")[2], b"it's");
+        assert_eq!(words(r#"SET k "a\"b\n""#)[2], b"a\"b\n");
+        assert_eq!(words(r#"SET k "\xff\x00""#)[2], vec![0xff, 0x00]);
+        assert_eq!(words("  GET   a  "), vec![b"GET".to_vec(), b"a".to_vec()]);
+        assert!(words("").is_empty());
+        assert!(tokenize(r#"SET k "open"#).is_err());
+        assert!(tokenize(r#"SET k "a"b"#).is_err());
+    }
+
+    /// A field name that is not UTF-8 goes out as its own bytes.
+    #[test]
+    fn a_binary_field_name_is_written_as_itself() {
+        let p = plan("h", ("field", serde_json::json!({"b64": "/wA=", "len": 2})), vec![("value", serde_json::json!("v"))], false);
+        let (argv, _) = row_command("hash", "h", &p).expect("a hash row can be written");
+        assert_eq!(argv[2].0, vec![0xff, 0x00]);
+    }
 
     fn plan(obj: &str, key: (&str, serde_json::Value), set: Vec<(&str, serde_json::Value)>, delete: bool) -> RowPlan {
         serde_json::from_value(json!({

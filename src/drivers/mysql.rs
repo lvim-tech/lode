@@ -179,7 +179,12 @@ async fn build_opts(spec: &ConnSpec, net: &NetContext, with_tls: bool) -> anyhow
         .ip_or_hostname(rhost.to_string())
         .tcp_port(rport.parse().unwrap_or(port))
         .user(if user.is_empty() { None } else { Some(user) })
-        .pass(password);
+        .pass(password)
+        // "Affected" means MATCHED, not CHANGED. Without it MySQL counts only
+        // rows whose value actually changed, so saving a cell unchanged — or to
+        // the value it already had — reports 0 rows, and `write_row` takes that
+        // for a row that is not there any more and rolls the save back.
+        .client_found_rows(true);
     if let Some(db) = spec.param_opt("database") {
         b = b.db_name(Some(db.to_string()));
     }
@@ -288,6 +293,22 @@ struct MysqlConnection {
 impl MysqlConnection {
     /// Run a statement, collecting text-rendered rows + columns + affected count.
     async fn run(&mut self, sql: &str) -> anyhow::Result<(Vec<Column>, Vec<Vec<Value>>, Option<u64>)> {
+        let mut whole = super::buffered::RowBudget::of_bytes(None);
+        self.run_within(sql, &mut whole).await
+    }
+
+    /// `run`, keeping no more of the result than `budget` allows.
+    ///
+    /// The rows are converted as they are READ (a fold), not collected first:
+    /// `collect` held every `Row` and then every converted row beside it, twice
+    /// the result at the peak, with no limit on either. Rows past the budget
+    /// are still read off the wire — the protocol needs the result consumed
+    /// before the connection can be used again — but they are not kept.
+    async fn run_within(
+        &mut self,
+        sql: &str,
+        budget: &mut super::buffered::RowBudget,
+    ) -> anyhow::Result<(Vec<Column>, Vec<Vec<Value>>, Option<u64>)> {
         let mut result = self.conn.query_iter(sql).await.map_err(|e| anyhow::anyhow!("{e}"))?;
 
         let mut columns: Vec<Column> = Vec::new();
@@ -300,18 +321,23 @@ impl MysqlConnection {
                 })
                 .collect();
         }
-        let rows: Vec<Row> = result.collect().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let out: Vec<Vec<Value>> = result
+            .reduce(Vec::new(), |mut out: Vec<Vec<Value>>, row: Row| {
+                if !budget.is_cut() {
+                    let mut r = Vec::with_capacity(row.len());
+                    for i in 0..row.len() {
+                        let v = row.as_ref(i).cloned().unwrap_or(mysql_async::Value::NULL);
+                        r.push(cell(&v));
+                    }
+                    if budget.take(&r) {
+                        out.push(r);
+                    }
+                }
+                out
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         let affected = result.affected_rows();
-
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let mut r = Vec::with_capacity(row.len());
-            for i in 0..row.len() {
-                let v = row.as_ref(i).cloned().unwrap_or(mysql_async::Value::NULL);
-                r.push(cell(&v));
-            }
-            out.push(r);
-        }
         let affected = if out.is_empty() { Some(affected) } else { None };
         Ok((columns, out, affected))
     }
@@ -566,8 +592,9 @@ impl Connection for MysqlConnection {
     }
 
     async fn execute(&mut self, stmt: &str) -> anyhow::Result<Box<dyn ResultStream>> {
-        let (columns, rows, affected) = self.run(stmt).await?;
-        Ok(Box::new(super::buffered::BufferedStream::new(columns, rows, affected)))
+        let mut budget = super::buffered::RowBudget::new();
+        let (columns, rows, affected) = self.run_within(stmt, &mut budget).await?;
+        Ok(Box::new(super::buffered::BufferedStream::new(columns, rows, affected).cut(&budget)))
     }
 
     fn cancel_token(&self) -> Option<Box<dyn CancelHandle>> {

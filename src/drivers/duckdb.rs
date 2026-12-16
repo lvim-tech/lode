@@ -13,7 +13,7 @@ use base64::Engine as _;
 use duckdb::types::{TimeUnit, Value as DuckValue};
 use duckdb::Connection as DuckConn;
 
-use crate::driver::{Connection, Driver, ResultStream};
+use crate::driver::{CancelHandle, Connection, Driver, ResultStream};
 use crate::net::NetContext;
 use crate::spec::{
     AuthKind, Caps, Column, ConnSpec, DriverMeta, Index, Node, ObjRef, ParamSpec, ParamType, RowOutcome, RowPlan,
@@ -38,7 +38,7 @@ const META: DriverMeta = DriverMeta {
     caps: Caps {
         sql: true,
         schemas: true,
-        cancel: false,
+        cancel: true, // the engine's interrupt handle, taken at open
         tls: false,
         tunnel: false,
         multi_db: false,
@@ -88,8 +88,10 @@ impl Driver for DuckdbDriver {
         })
         .await?
         .map_err(|e| anyhow::anyhow!("duckdb open failed: {e}"))?;
+        let interrupt = conn.interrupt_handle();
         Ok(Box::new(DuckdbConnection {
             conn: Arc::new(Mutex::new(conn)),
+            interrupt,
         }))
     }
 }
@@ -247,10 +249,37 @@ fn bound(v: &Value) -> DuckValue {
 
 struct DuckdbConnection {
     conn: Arc<Mutex<DuckConn>>,
+    /// DuckDB's interrupt for this connection, taken at open: the blocking
+    /// thread running a statement holds the mutex, and this reaches past it.
+    interrupt: Arc<duckdb::InterruptHandle>,
+}
+
+/// Stops the statement running on one DuckDB connection — an analytical
+/// engine is exactly where a query runs for minutes.
+struct DuckCancel(Arc<duckdb::InterruptHandle>);
+
+#[async_trait]
+impl CancelHandle for DuckCancel {
+    async fn cancel(&self) -> anyhow::Result<()> {
+        self.0.interrupt();
+        Ok(())
+    }
 }
 
 impl DuckdbConnection {
     async fn run(&self, sql: String) -> anyhow::Result<(Vec<Column>, Vec<Vec<Value>>, Option<u64>)> {
+        let (columns, rows, affected, _) = self.run_within(sql, super::buffered::RowBudget::of_bytes(None)).await?;
+        Ok((columns, rows, affected))
+    }
+
+    /// `run`, reading no more of the result than `budget` allows: DuckDB
+    /// streams its rows, so a result past the budget stops being READ, not
+    /// merely kept. Hands the budget back so the caller can say it was cut.
+    async fn run_within(
+        &self,
+        sql: String,
+        mut budget: super::buffered::RowBudget,
+    ) -> anyhow::Result<(Vec<Column>, Vec<Vec<Value>>, Option<u64>, super::buffered::RowBudget)> {
         let arc = self.conn.clone();
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let conn = arc.lock().unwrap();
@@ -280,6 +309,9 @@ impl DuckdbConnection {
                     let v: DuckValue = r.get(i).map_err(|e| anyhow::anyhow!("{e}"))?;
                     row.push(cell(v));
                 }
+                if !budget.take(&row) {
+                    break;
+                }
                 out.push(row);
             }
             // No rows: derive columns from the prepared statement itself (a DDL/DML
@@ -287,7 +319,7 @@ impl DuckdbConnection {
             if columns.is_empty() {
                 let cc = stmt.column_count();
                 if cc == 0 {
-                    return Ok((Vec::new(), Vec::new(), Some(0)));
+                    return Ok((Vec::new(), Vec::new(), Some(0), budget));
                 }
                 columns = (0..cc)
                     .map(|i| Column {
@@ -306,10 +338,10 @@ impl DuckdbConnection {
             };
             if is_mutation && columns.len() == 1 && columns[0].name == "Count" && out.len() == 1 {
                 if let Value::Int(n) = &out[0][0] {
-                    return Ok((Vec::new(), Vec::new(), Some((*n).max(0) as u64)));
+                    return Ok((Vec::new(), Vec::new(), Some((*n).max(0) as u64), budget));
                 }
             }
-            Ok((columns, out, None))
+            Ok((columns, out, None, budget))
         })
         .await?
     }
@@ -317,6 +349,10 @@ impl DuckdbConnection {
 
 #[async_trait]
 impl Connection for DuckdbConnection {
+    fn cancel_token(&self) -> Option<Box<dyn CancelHandle>> {
+        Some(Box::new(DuckCancel(self.interrupt.clone())))
+    }
+
     async fn databases(&mut self) -> anyhow::Result<Vec<String>> {
         Ok(vec!["main".to_string()])
     }
@@ -456,8 +492,9 @@ impl Connection for DuckdbConnection {
     }
 
     async fn execute(&mut self, stmt: &str) -> anyhow::Result<Box<dyn ResultStream>> {
-        let (columns, rows, affected) = self.run(stmt.to_string()).await?;
-        Ok(Box::new(super::buffered::BufferedStream::new(columns, rows, affected)))
+        let (columns, rows, affected, budget) =
+            self.run_within(stmt.to_string(), super::buffered::RowBudget::new()).await?;
+        Ok(Box::new(super::buffered::BufferedStream::new(columns, rows, affected).cut(&budget)))
     }
 
     async fn close(self: Box<Self>) -> anyhow::Result<()> {

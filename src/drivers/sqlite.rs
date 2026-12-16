@@ -6,6 +6,7 @@
 // file path (":memory:" for an in-memory database); there is no host/port/auth.
 // Values come back through rusqlite's owned Value and render as text.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -13,7 +14,7 @@ use base64::Engine as _;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::Connection as SqliteConn;
 
-use crate::driver::{Connection, Driver, ResultStream};
+use crate::driver::{CancelHandle, Connection, Driver, ResultStream};
 use crate::net::NetContext;
 use crate::spec::{
     AuthKind, Caps, Column, ConnSpec, DriverMeta, Index, Node, ObjRef, ParamSpec, ParamType,
@@ -38,7 +39,7 @@ const META: DriverMeta = DriverMeta {
     caps: Caps {
         sql: true,
         schemas: true,
-        cancel: false, // embedded + fast; no async cancel channel
+        cancel: true, // sqlite3_interrupt, through the handle taken at open
         tls: false,
         tunnel: false,
         multi_db: false,
@@ -148,8 +149,11 @@ impl Driver for SqliteDriver {
         })
         .await?
         .map_err(|e| anyhow::anyhow!("sqlite open failed: {e}"))?;
+        let interrupt = Arc::new(conn.get_interrupt_handle());
         Ok(Box::new(SqliteConnection {
             conn: Arc::new(Mutex::new(conn)),
+            interrupt,
+            stopped: Arc::new(AtomicBool::new(false)),
         }))
     }
 }
@@ -233,64 +237,151 @@ fn bind(v: &Value) -> SqlValue {
 /// on spawn_blocking with a 'static handle.
 struct SqliteConnection {
     conn: Arc<Mutex<SqliteConn>>,
+    /// `sqlite3_interrupt` for this connection. Taken at open, because the
+    /// handle is the one thing that can reach a statement while the mutex
+    /// above is held by the blocking thread running it.
+    interrupt: Arc<rusqlite::InterruptHandle>,
+    /// Set by a cancel, read between the statements of a batch.
+    /// `sqlite3_interrupt` only reaches a statement that is RUNNING: one that
+    /// lands while the next statement of `a; b; c` is being prepared does
+    /// nothing, and the rest of the batch — its writes included — ran on a
+    /// thread nobody was waiting for any more.
+    stopped: Arc<AtomicBool>,
+}
+
+/// Stops the statement running on one SQLite connection. "Embedded and fast"
+/// is true of most statements and false of a cross join or a recursive CTE
+/// over a big file, and those held the connection with nothing to stop them.
+struct SqliteCancel(Arc<rusqlite::InterruptHandle>, Arc<AtomicBool>);
+
+#[async_trait]
+impl CancelHandle for SqliteCancel {
+    async fn cancel(&self) -> anyhow::Result<()> {
+        self.1.store(true, Ordering::SeqCst);
+        self.0.interrupt();
+        Ok(())
+    }
 }
 
 impl SqliteConnection {
-    /// Run one statement on a blocking thread. A statement that returns no columns
-    /// (DDL/DML) reports its changed-row count as `affected`.
+    /// Run the statements in `sql` on a blocking thread. When none returns
+    /// columns (DDL/DML), their changed-row counts add up to `affected`.
     async fn run(&self, sql: String) -> anyhow::Result<(Vec<Column>, Vec<Vec<Value>>, Option<u64>)> {
+        let (c, r, a, _) = self.run_within(sql, None).await?;
+        Ok((c, r, a))
+    }
+
+    /// `run`, reading each result only while it fits in `limit` bytes (see
+    /// `RowBudget`). The budget is PER RESULT: a statement before the last
+    /// one that returned rows is not shown, so it must not spend the shown
+    /// one's room. The budget of the result shown comes back, to say whether
+    /// it was cut.
+    async fn run_within(
+        &self,
+        sql: String,
+        limit: Option<usize>,
+    ) -> anyhow::Result<(Vec<Column>, Vec<Vec<Value>>, Option<u64>, RowBudget)> {
         let arc = self.conn.clone();
+        let stopped = self.stopped.clone();
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let conn = arc.lock().unwrap();
-            let stmt = conn.prepare(&sql).map_err(|e| anyhow::anyhow!("{e}"))?;
-            let ncol = stmt.column_count();
-            if ncol == 0 {
-                // Run the ENTIRE batch — `prepare` parses only the FIRST statement, so a multi-statement
-                // migration would otherwise execute only its first `;` silently. execute_batch runs them all.
-                drop(stmt);
-                conn.execute_batch(&sql).map_err(|e| anyhow::anyhow!("{e}"))?;
-                return Ok((Vec::new(), Vec::new(), Some(conn.changes())));
-            }
-            let mut stmt = stmt;
-            // The DECLARED type, where SQLite has one.
-            //
-            // It said nothing at all before, which was defensible while the
-            // type was only ever shown — SQLite's types are advisory, and a
-            // column declared INTEGER can hold a string. It is not defensible
-            // now that the engine derives a `kind` from it: saying nothing
-            // means every column of every SQLite query reads as `unknown`,
-            // and a client that could have put a declared INTEGER on a value
-            // axis has to go back to guessing from the page.
-            //
-            // `decl_type` is None for an expression (`COUNT(*)`, `a + b`),
-            // which is correct: that column has no declared type, and an
-            // empty string is how this struct says so.
-            let columns: Vec<Column> = stmt
-                .columns()
-                .iter()
-                .map(|c| Column {
-                    name: c.name().to_string(),
-                    type_name: c.decl_type().unwrap_or_default().to_string(),
-                })
-                .collect();
-            let mut out: Vec<Vec<Value>> = Vec::new();
-            let mut rows = stmt.query([]).map_err(|e| anyhow::anyhow!("{e}"))?;
-            while let Some(r) = rows.next().map_err(|e| anyhow::anyhow!("{e}"))? {
-                let mut row = Vec::with_capacity(ncol);
-                for i in 0..ncol {
-                    let v: SqlValue = r.get(i).map_err(|e| anyhow::anyhow!("{e}"))?;
-                    row.push(cell(v));
+            // A new call: a cancel meant for the one before is not for this one.
+            stopped.store(false, Ordering::SeqCst);
+            // EVERY statement in the text, in order, each through SQLite's own
+            // parser (`Batch` steps over the tail `prepare` leaves). The first
+            // version prepared only the first: `SELECT …; DELETE …` ran the
+            // SELECT and silently dropped the DELETE, and `UPDATE …; SELECT …`
+            // went through `execute_batch`, which ran both and threw the rows
+            // away. Now a statement that changes rows adds to `affected`, and
+            // the LAST one that returns columns is the result shown.
+            let mut result: Option<(Vec<Column>, Vec<Vec<Value>>, RowBudget)> = None;
+            let mut changed: u64 = 0;
+            let mut batch = rusqlite::Batch::new(&conn, &sql);
+            loop {
+                if stopped.load(Ordering::SeqCst) {
+                    anyhow::bail!("interrupted");
                 }
-                out.push(row);
+                let Some(mut stmt) = batch.next().map_err(|e| anyhow::anyhow!("{e}"))? else {
+                    break;
+                };
+                let ncol = stmt.column_count();
+                if ncol == 0 {
+                    // `changes()` is the count of the last INSERT/UPDATE/DELETE, and DDL does not reset it:
+                    // `INSERT … (3 rows); CREATE INDEX …` read 3 twice and said 6. Counted only when this
+                    // statement moved the running total.
+                    let before = conn.total_changes();
+                    stmt.raw_execute().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    if conn.total_changes() != before {
+                        changed += conn.changes();
+                    }
+                    continue;
+                }
+                let mut budget = RowBudget::of_bytes(limit);
+                let (columns, out) = read_rows(&mut stmt, ncol, &mut budget)?;
+                result = Some((columns, out, budget));
             }
-            Ok((columns, out, None))
+            Ok(match result {
+                Some((columns, out, budget)) => (columns, out, None, budget),
+                None => (Vec::new(), Vec::new(), Some(changed), RowBudget::of_bytes(None)),
+            })
         })
         .await?
     }
 }
 
+/// The columns and rows of one statement that returns some.
+fn read_rows(
+    stmt: &mut rusqlite::Statement<'_>,
+    ncol: usize,
+    budget: &mut RowBudget,
+) -> anyhow::Result<(Vec<Column>, Vec<Vec<Value>>)> {
+    // The DECLARED type, where SQLite has one.
+    //
+    // It said nothing at all before, which was defensible while the
+    // type was only ever shown — SQLite's types are advisory, and a
+    // column declared INTEGER can hold a string. It is not defensible
+    // now that the engine derives a `kind` from it: saying nothing
+    // means every column of every SQLite query reads as `unknown`,
+    // and a client that could have put a declared INTEGER on a value
+    // axis has to go back to guessing from the page.
+    //
+    // `decl_type` is None for an expression (`COUNT(*)`, `a + b`),
+    // which is correct: that column has no declared type, and an
+    // empty string is how this struct says so.
+    let columns: Vec<Column> = stmt
+        .columns()
+        .iter()
+        .map(|c| Column {
+            name: c.name().to_string(),
+            type_name: c.decl_type().unwrap_or_default().to_string(),
+        })
+        .collect();
+    let mut out: Vec<Vec<Value>> = Vec::new();
+    let mut rows = stmt.query([]).map_err(|e| anyhow::anyhow!("{e}"))?;
+    while let Some(r) = rows.next().map_err(|e| anyhow::anyhow!("{e}"))? {
+        let mut row = Vec::with_capacity(ncol);
+        for i in 0..ncol {
+            let v: SqlValue = r.get(i).map_err(|e| anyhow::anyhow!("{e}"))?;
+            row.push(cell(v));
+        }
+        // Spent: stop STEPPING the statement, which is what keeps the
+        // memory down — SQLite produces rows one at a time.
+        if !budget.take(&row) {
+            break;
+        }
+        out.push(row);
+    }
+    Ok((columns, out))
+}
+
+use super::buffered::RowBudget;
+
 #[async_trait]
 impl Connection for SqliteConnection {
+    fn cancel_token(&self) -> Option<Box<dyn CancelHandle>> {
+        Some(Box::new(SqliteCancel(self.interrupt.clone(), self.stopped.clone())))
+    }
+
     async fn databases(&mut self) -> anyhow::Result<Vec<String>> {
         let (_c, rows, _a) = self.run("PRAGMA database_list".to_string()).await?;
         // PRAGMA database_list → (seq, name, file); the name is column 1.
@@ -526,11 +617,64 @@ impl Connection for SqliteConnection {
     }
 
     async fn execute(&mut self, stmt: &str) -> anyhow::Result<Box<dyn ResultStream>> {
-        let (columns, rows, affected) = self.run(stmt.to_string()).await?;
-        Ok(Box::new(super::buffered::BufferedStream::new(columns, rows, affected)))
+        let limit = RowBudget::new().bytes();
+        let (columns, rows, affected, budget) = self.run_within(stmt.to_string(), limit).await?;
+        Ok(Box::new(super::buffered::BufferedStream::new(columns, rows, affected).cut(&budget)))
     }
 
     async fn close(self: Box<Self>) -> anyhow::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem() -> SqliteConnection {
+        let conn = SqliteConn::open_in_memory().unwrap();
+        let interrupt = Arc::new(conn.get_interrupt_handle());
+        SqliteConnection { conn: Arc::new(Mutex::new(conn)), interrupt, stopped: Arc::new(AtomicBool::new(false)) }
+    }
+
+    /// Every statement in the text runs — the second one is not dropped
+    /// because the first returned rows — and the rows shown are the last
+    /// query's.
+    /// DDL does not reset `sqlite3_changes`, so a batch that ends in one used
+    /// to count the last INSERT again.
+    #[tokio::test]
+    async fn ddl_adds_nothing_to_affected() {
+        let c = mem();
+        let (_, _, a) = c
+            .run("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (1), (2), (3); CREATE INDEX i ON t (n)".into())
+            .await
+            .unwrap();
+        assert_eq!(a, Some(3));
+        let (_, _, a) = c.run("CREATE TABLE u (b); CREATE TABLE v (c)".into()).await.unwrap();
+        assert_eq!(a, Some(0), "a DDL-only batch changed no rows");
+    }
+
+    /// The between-statements flag a cancel sets is for THAT call: the next
+    /// one starts clean rather than failing at once.
+    #[tokio::test]
+    async fn a_new_call_starts_with_the_flag_clear() {
+        let c = mem();
+        c.stopped.store(true, Ordering::SeqCst);
+        let (_, rows, _) = c.run("SELECT 1".into()).await.unwrap();
+        assert_eq!(serde_json::to_value(&rows).unwrap(), serde_json::json!([[1]]));
+    }
+
+    #[tokio::test]
+    async fn every_statement_in_the_text_runs() {
+        let c = mem();
+        c.run("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (1), (2), (3)".into()).await.unwrap();
+        let (cols, rows, affected) = c.run("SELECT n FROM t; DELETE FROM t WHERE n = 1".into()).await.unwrap();
+        assert_eq!(cols[0].name, "n");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(affected, None);
+        let (_, rows, _) = c.run("UPDATE t SET n = n * 10; SELECT n FROM t ORDER BY n".into()).await.unwrap();
+        assert_eq!(serde_json::to_value(&rows).unwrap(), serde_json::json!([[20], [30]]));
+        let (_, _, affected) = c.run("DELETE FROM t WHERE n = 20; DELETE FROM t".into()).await.unwrap();
+        assert_eq!(affected, Some(2), "the counts of both statements");
     }
 }

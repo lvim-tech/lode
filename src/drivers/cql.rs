@@ -67,7 +67,7 @@ const AUTH: &[AuthKind] = &[AuthKind::None, AuthKind::Password];
 const CAPS: Caps = Caps {
     sql: true,
     schemas: true,
-    cancel: false,
+    cancel: true, // by dropping the request (`cancel_by_drop`)
     tls: true,
     tunnel: true,
     multi_db: true,
@@ -365,6 +365,11 @@ impl CqlConnection {
 
 #[async_trait]
 impl Connection for CqlConnection {
+    /// Stopped by dropping the statement: requests are multiplexed by stream id; a dropped one is forgotten without touching the others.
+    fn cancel_by_drop(&self) -> bool {
+        true
+    }
+
     async fn databases(&mut self) -> anyhow::Result<Vec<String>> {
         let (_c, rows) = self.run("SELECT keyspace_name FROM system_schema.keyspaces").await?;
         Ok(rows
@@ -573,7 +578,11 @@ impl Connection for CqlConnection {
 
     async fn execute(&mut self, stmt: &str) -> anyhow::Result<Box<dyn ResultStream>> {
         let (columns, rows) = self.run(stmt).await?;
-        Ok(Box::new(super::buffered::BufferedStream::new(columns, rows, None)))
+        // The client library hands the result over whole; the engine keeps
+        // only what fits its budget, and says so.
+        let mut budget = super::buffered::RowBudget::new();
+        let rows = budget.keep(rows);
+        Ok(Box::new(super::buffered::BufferedStream::new(columns, rows, None).cut(&budget)))
     }
 
     async fn close(self: Box<Self>) -> anyhow::Result<()> {

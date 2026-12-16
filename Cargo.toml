@@ -56,7 +56,9 @@ libc = "0.2"
 # AWS SigV4, for the drivers whose database is an HTTP API. The signing is the
 # part that is actually testable offline (AWS publishes canonical vectors), so
 # it is written here rather than taken from a crate that would hide it.
-sha2 = { version = "0.9", optional = true }
+# sha2 is unconditional: the store also uses it, to match an approval to the
+# exact statement it was for without keeping that statement's credentials.
+sha2 = "0.9"
 hmac = { version = "0.10", optional = true }
 
 # ── driver crates, each behind a feature so a build can pick its DB set ───────
@@ -173,7 +175,7 @@ tunnel = ["dep:russh", "tls"]
 postgres = ["dep:tokio-postgres", "dep:tokio-postgres-rustls", "dep:bytes", "tls"]
 cockroachdb = ["postgres"] # registry alias over the postgres wire driver
 # The drivers whose database is an HTTP API. `aws` is the signing they share.
-aws = ["dep:sha2", "dep:hmac", "dep:reqwest", "tls"]
+aws = ["dep:hmac", "dep:reqwest", "tls"]
 s3 = ["aws"]
 dynamodb = ["aws"]
 cloudwatch = ["aws"]

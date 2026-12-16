@@ -94,7 +94,7 @@ const META: DriverMeta = DriverMeta {
     caps: Caps {
         sql: true,
         schemas: true,
-        cancel: false,
+        cancel: true, // by dropping the HTTP request (`cancel_by_drop`)
         tls: true, // always HTTPS
         tunnel: false,
         multi_db: true,
@@ -286,6 +286,11 @@ impl SnowflakeConnection {
 
 #[async_trait]
 impl Connection for SnowflakeConnection {
+    /// Stopped by dropping the statement: an HTTP request: dropping it closes that request and no other.
+    fn cancel_by_drop(&self) -> bool {
+        true
+    }
+
     async fn databases(&mut self) -> anyhow::Result<Vec<String>> {
         self.string_column("SELECT DATABASE_NAME FROM INFORMATION_SCHEMA.DATABASES ORDER BY DATABASE_NAME")
             .await
@@ -408,7 +413,11 @@ impl Connection for SnowflakeConnection {
 
     async fn execute(&mut self, stmt: &str) -> anyhow::Result<Box<dyn ResultStream>> {
         let (columns, rows) = self.query(stmt).await?;
-        Ok(Box::new(super::buffered::BufferedStream::new(columns, rows, None)))
+        // The client library hands the result over whole; the engine keeps
+        // only what fits its budget, and says so.
+        let mut budget = super::buffered::RowBudget::new();
+        let rows = budget.keep(rows);
+        Ok(Box::new(super::buffered::BufferedStream::new(columns, rows, None).cut(&budget)))
     }
 
     fn encrypted(&self) -> bool {

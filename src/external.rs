@@ -113,8 +113,9 @@ pub struct CapsOwned {
     pub sql: bool,
     #[serde(default)]
     pub schemas: bool,
-    #[serde(default)]
-    pub cancel: bool,
+    // `cancel`, `metrics` and `edit` are not fields here on purpose: a child
+    // that claims them is not believed (see `into_static`), and an unknown
+    // field is ignored on the way in, which is what not believing it means.
     #[serde(default)]
     pub tls: bool,
     #[serde(default)]
@@ -127,11 +128,6 @@ pub struct CapsOwned {
     pub indexes: bool,
     #[serde(default)]
     pub ddl: bool,
-    #[serde(default)]
-    pub metrics: bool,
-    /// NOT honoured. See `into_static`.
-    #[serde(default)]
-    pub edit: bool,
 }
 
 /// Leak a string for the life of the process.
@@ -205,6 +201,10 @@ struct Pipe {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
+    /// A reply line read in part when the last wait ran out of time. Kept here
+    /// rather than in a local, so the rest of it is joined to it next time
+    /// instead of being parsed as a line of its own.
+    partial: Vec<u8>,
 }
 
 impl Pipe {
@@ -227,6 +227,7 @@ impl Pipe {
             stdin,
             stdout,
             next_id: 1,
+            partial: Vec::new(),
         })
     }
 
@@ -252,30 +253,55 @@ impl Pipe {
             self.stdin.flush().await
         }
         .await;
+        // A broken pipe is not the end of the story: a program that printed
+        // its answer — or its complaint — and exited without reading closes
+        // its stdin first, and what it printed is still on its stdout. Reading
+        // it is what makes "echo not-json" fail as not JSON every time, rather
+        // than as "exited" whenever its exit beat this write.
+        let mut gone = false;
         if let Err(e) = sent {
-            if e.kind() == std::io::ErrorKind::BrokenPipe {
-                anyhow::bail!("the driver program exited before it could be asked '{method}'");
+            if e.kind() != std::io::ErrorKind::BrokenPipe {
+                return Err(anyhow::anyhow!("could not send '{method}' to the driver program: {e}"));
             }
-            return Err(anyhow::anyhow!("could not send '{method}' to the driver program: {e}"));
+            gone = true;
         }
 
-        let mut buf = String::new();
-        let n = tokio::time::timeout(timeout, self.stdout.read_line(&mut buf))
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!("the driver program did not answer '{method}' within {}s", timeout.as_secs())
-            })??;
-        if n == 0 {
-            anyhow::bail!("the driver program closed its output while answering '{method}'");
-        }
-        let v: Json = serde_json::from_str(buf.trim())
-            .map_err(|e| anyhow::anyhow!("the driver program answered '{method}' with something that is not JSON: {e}"))?;
-        if v.get("id").and_then(|x| x.as_u64()) != Some(id) {
-            anyhow::bail!(
-                "the driver program answered '{method}' with the wrong id — it is answering a \
-                 question nobody asked"
-            );
-        }
+        // Replies to EARLIER ids are skipped. A request that timed out still
+        // gets its answer eventually, and that late answer is the next line on
+        // the pipe: read as the reply to THIS request, it was "the wrong id",
+        // and so was every reply after it — one timeout put the whole
+        // connection one answer behind for good.
+        let deadline = tokio::time::Instant::now() + timeout;
+        let v: Json = loop {
+            // `read_until` keeps what it has read in `partial` when the timeout
+            // cancels it; `read_line` into a local would drop half a reply.
+            let read = tokio::time::timeout_at(deadline, self.stdout.read_until(b'\n', &mut self.partial))
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("the driver program did not answer '{method}' within {}s", timeout.as_secs())
+                })?;
+            let n = read?;
+            // End of output with nothing read: the program has gone. A last
+            // line WITHOUT a newline is still a line — `printf` writes one.
+            if n == 0 && self.partial.is_empty() {
+                if gone {
+                    anyhow::bail!("the driver program exited before it could be asked '{method}'");
+                }
+                anyhow::bail!("the driver program closed its output while answering '{method}'");
+            }
+            let line = std::mem::take(&mut self.partial);
+            let v: Json = serde_json::from_slice(line.trim_ascii()).map_err(|e| {
+                anyhow::anyhow!("the driver program answered '{method}' with something that is not JSON: {e}")
+            })?;
+            match v.get("id").and_then(|x| x.as_u64()) {
+                Some(got) if got == id => break v,
+                Some(got) if got < id => continue,
+                _ => anyhow::bail!(
+                    "the driver program answered '{method}' with the wrong id — it is answering a \
+                     question nobody asked"
+                ),
+            }
+        };
         if v.get("ok").and_then(|x| x.as_bool()) == Some(false) {
             let msg = v.get("error").and_then(|x| x.as_str()).unwrap_or("it refused, without saying why");
             anyhow::bail!("{msg}");
@@ -612,6 +638,20 @@ mod tests {
             "{e}"
         );
         assert!(!e.contains("os error"), "it should not name a system call: {e}");
+    }
+
+    /// A reply that arrives AFTER its request timed out is skipped, and the
+    /// next request gets its own reply — not the late one, and not "wrong id"
+    /// for ever after.
+    #[tokio::test]
+    async fn a_late_reply_does_not_shift_the_ones_after_it() {
+        let script = r#"read -r _; sleep 1; printf '{"id":1,"ok":true,"result":{"n":1}}\n'; read -r _; printf '{"id":2,"ok":true,"result":{"n":2}}\n'; read -r _"#;
+        let mut pipe = Pipe::spawn(script).await.unwrap();
+        let first = pipe.call("one", json!({}), std::time::Duration::from_millis(300)).await;
+        assert!(first.unwrap_err().to_string().contains("did not answer"));
+        let second = pipe.call("two", json!({}), std::time::Duration::from_secs(5)).await.unwrap();
+        assert_eq!(second["n"], 2);
+        let _ = pipe.child.kill().await;
     }
 
     /// A child answering a question nobody asked must not have its answer used:

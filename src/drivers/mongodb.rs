@@ -134,6 +134,45 @@ const MONGO_DDL_OPS: &[crate::spec::DdlOp] = &[
         asks: crate::spec::ASK_DROP_INDEX,
         scope: crate::spec::DdlScope::Index,
     },
+    // A FIELD is not declared anywhere in Mongo: it is whatever the documents
+    // hold. So "add", "rename" and "remove" a field are changes to EVERY
+    // document in the collection — an `update` with an empty filter and
+    // `multi`. Written out like the rest, to read before it runs; and a
+    // `multi` update with no filter is what `classify` asks about anyway.
+    //
+    // Each filter names only the documents the change is about (`$exists`),
+    // so the count the server answers with is the documents that changed,
+    // not the size of the collection.
+    crate::spec::DdlOp {
+        op: "add_field",
+        label: "Add a field to every document\u{2026}",
+        template: concat!(
+            "{\"update\": \"{table}\", \"updates\": [{\"q\": {\"{field}\": {\"$exists\": false}}, ",
+            "\"u\": {\"$set\": {\"{field}\": {value}}}, \"multi\": true}]}"
+        ),
+        asks: MONGO_ASK_ADD_FIELD,
+        scope: crate::spec::DdlScope::Column,
+    },
+    crate::spec::DdlOp {
+        op: "rename_field",
+        label: "Rename this field\u{2026}",
+        template: concat!(
+            "{\"update\": \"{table}\", \"updates\": [{\"q\": {\"{column}\": {\"$exists\": true}}, ",
+            "\"u\": {\"$rename\": {\"{column}\": \"{to}\"}}, \"multi\": true}]}"
+        ),
+        asks: crate::spec::ASK_RENAME,
+        scope: crate::spec::DdlScope::Column,
+    },
+    crate::spec::DdlOp {
+        op: "remove_field",
+        label: "Remove this field from every document",
+        template: concat!(
+            "{\"update\": \"{table}\", \"updates\": [{\"q\": {\"{column}\": {\"$exists\": true}}, ",
+            "\"u\": {\"$unset\": {\"{column}\": \"\"}}, \"multi\": true}]}"
+        ),
+        asks: crate::spec::ASK_COLUMN,
+        scope: crate::spec::DdlScope::Column,
+    },
     // Dropping one is a command too, and the name is the collection that
     // was clicked — so it asks nothing.
     crate::spec::DdlOp {
@@ -151,6 +190,19 @@ const MONGO_DDL_OPS: &[crate::spec::DdlOp] = &[
         template: "{\"create\": \"{name}\"}",
         asks: MONGO_ASK_NEW,
         scope: crate::spec::DdlScope::New,
+    },
+];
+
+/// A new field: its name, and the value every document that lacks it gets.
+/// The value is JSON as typed — `0`, `"text"`, `null`, `[]` — because a field
+/// has no declared type to turn a bare word into one.
+const MONGO_ASK_ADD_FIELD: &[crate::spec::DdlAsk] = &[
+    crate::spec::DdlAsk { key: "field", label: "Name", kind: crate::spec::AskKind::Text, suggest: "" },
+    crate::spec::DdlAsk {
+        key: "value",
+        label: "Value (JSON: 0, \"text\", null, [])",
+        kind: crate::spec::AskKind::Text,
+        suggest: "null",
     },
 ];
 
@@ -195,7 +247,7 @@ const MONGO_META: DriverMeta = DriverMeta {
     caps: Caps {
         sql: false,
         schemas: true,
-        cancel: false, // no protocol-level query cancel in this phase (killOp is a later add)
+        cancel: true, // by dropping the operation (`cancel_by_drop`); killOp is a later add
         tls: true,
         tunnel: true,
         multi_db: true,
@@ -310,6 +362,26 @@ impl Driver for MongoDriver {
         }
         if obj.contains_key("update") && empty_filter("updates") {
             return Some("update with an empty filter rewrites EVERY document".into());
+        }
+        // A FIELD taken out of, or renamed in, every document that has it. The
+        // filter is not empty — it names the documents with the field — so
+        // the check above passes it; but the data under that name is gone
+        // from all of them, and that is what has to be asked about.
+        if obj.contains_key("update") {
+            let multi_op = |op: &str| {
+                obj.get("updates").and_then(|v| v.as_array()).is_some_and(|a| {
+                    a.iter().any(|e| {
+                        e.get("multi").and_then(|m| m.as_bool()) == Some(true)
+                            && e.get("u").and_then(|u| u.get(op)).is_some()
+                    })
+                })
+            };
+            if multi_op("$unset") {
+                return Some("$unset with multi removes the field from EVERY document that has it".into());
+            }
+            if multi_op("$rename") {
+                return Some("$rename with multi renames the field in EVERY document that has it".into());
+            }
         }
         None
     }
@@ -603,8 +675,68 @@ fn json_to_bson(v: &serde_json::Value) -> anyhow::Result<Bson> {
             Bson::try_from(serde_json::to_value(&doc)?)
                 .map_err(|e| anyhow::anyhow!("{e}"))?
         }
+        // Bytes as BYTES. They arrive as `{ b64, len }`, and handed to
+        // `Bson::try_from` as they stand they became a sub-document with a
+        // `b64` field — a binary field turned into an object by saving it.
+        V::Bytes { b64, .. } => Bson::Binary(mongodb::bson::Binary {
+            subtype: mongodb::bson::spec::BinarySubtype::Generic,
+            bytes: base64::engine::general_purpose::STANDARD
+                .decode(b64.as_bytes())
+                .map_err(|e| anyhow::anyhow!("not base64: {e}"))?,
+        }),
         _ => Bson::try_from(v.clone()).map_err(|e| anyhow::anyhow!("{e}"))?,
     })
+}
+
+/// `plan` with every value replaced by `"?"`: the shape of the write.
+fn shape_plan(plan: &RowPlan) -> RowPlan {
+    let q = |pairs: &[(String, serde_json::Value)]| {
+        pairs.iter().map(|(k, _)| (k.clone(), serde_json::Value::String("?".into()))).collect()
+    };
+    RowPlan {
+        obj: plan.obj.clone(),
+        key: q(&plan.key),
+        set: q(&plan.set),
+        delete: plan.delete,
+        insert: plan.insert,
+    }
+}
+
+/// `_document` is the whole document, shown for reading — a column this
+/// driver adds, not a field. Edited, it was written back as a NEW field called
+/// `_document` holding a copy of the document. A collection that really has a
+/// field of that name is the one thing this refuses wrongly, and is rare
+/// enough to be told so rather than guessed at.
+fn refuse_synthetic(plan: &RowPlan) -> anyhow::Result<()> {
+    if plan.set.iter().any(|(k, _)| k == "_document") {
+        anyhow::bail!(
+            "'_document' is the whole document, shown for reading — edit its fields in their own columns"
+        );
+    }
+    Ok(())
+}
+
+/// Give each value in `set` the numeric or binary type the same field has in
+/// `original`, where the new value is the same KIND of thing. A value of a
+/// different kind — a string where a number was — is what somebody typed, and
+/// is written as typed.
+fn keep_types(set: &mut Document, original: &Document) {
+    for (k, v) in set.iter_mut() {
+        let Some(was) = original.get(k) else { continue };
+        let kept = match (was, &*v) {
+            (Bson::Int64(_), Bson::Int32(i)) => Some(Bson::Int64(*i as i64)),
+            (Bson::Double(_), Bson::Int32(i)) => Some(Bson::Double(*i as f64)),
+            (Bson::Double(_), Bson::Int64(i)) => Some(Bson::Double(*i as f64)),
+            (Bson::Binary(b), Bson::Binary(n)) if b.subtype != n.subtype => Some(Bson::Binary(mongodb::bson::Binary {
+                subtype: b.subtype,
+                bytes: n.bytes.clone(),
+            })),
+            _ => None,
+        };
+        if let Some(kept) = kept {
+            *v = kept;
+        }
+    }
 }
 
 fn columns_for(keys: &[String]) -> Vec<Column> {
@@ -650,12 +782,10 @@ impl MongoConnection {
         let db = self.client.database(&self.db);
 
         if let Ok(coll) = doc.get_str("find") {
-            let filter = doc.get_document("filter").cloned().unwrap_or_default();
+            let (filter, options) = find_parts(&doc)?;
             let handle = db.collection::<Document>(coll);
-            let limit = doc
-                .get_i64("limit")
-                .ok()
-                .or_else(|| doc.get_i32("limit").ok().map(|i| i as i64));
+            let limit = options.limit;
+            let skip = options.skip.unwrap_or(0);
             // UP-FRONT total, so the result counter reads `1–50 / N` instead of `?` — but NOT at any price.
             // `count_documents` is a real traversal: with no filter it walks the whole collection to say how
             // many documents are in it, and over a tunnel that walk was the slowest thing in a browse (a
@@ -673,26 +803,25 @@ impl MongoConnection {
                 Some(l) if l > 0 => (n as usize).min(l as usize),
                 _ => n as usize,
             };
+            // A `skip` comes off the front of the count as it does off the result.
             let total = if filter.is_empty() {
-                handle.estimated_document_count().await.ok().map(cap)
+                handle
+                    .estimated_document_count()
+                    .await
+                    .ok()
+                    .map(|n| cap(n.saturating_sub(skip)))
             } else {
-                let counting = handle.count_documents(filter.clone());
+                let counting = handle.count_documents(filter.clone()).skip(skip);
                 match limit {
                     Some(l) if l > 0 => counting.limit(l as u64).await.ok().map(cap),
                     _ => counting.await.ok().map(cap),
                 }
             };
-            let mut f = handle.find(filter);
-            if let Ok(sort) = doc.get_document("sort") {
-                f = f.sort(sort.clone());
-            }
-            if let Some(l) = limit {
-                f = f.limit(l);
-            }
-            if let Ok(proj) = doc.get_document("projection") {
-                f = f.projection(proj.clone());
-            }
-            let cursor = f.await.map_err(|e| anyhow::anyhow!("{e}"))?;
+            let cursor = handle
+                .find(filter)
+                .with_options(options)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             return MongoCursorStream::open(cursor, total).await;
         }
 
@@ -719,6 +848,78 @@ impl MongoConnection {
     }
 }
 
+/// The options of the `find` command a `find` document may carry, by their
+/// command names. Everything `FindOptions` reads.
+const FIND_OPTIONS: &[&str] = &[
+    "sort",
+    "projection",
+    "limit",
+    "skip",
+    "hint",
+    "collation",
+    "maxTimeMS",
+    "comment",
+    "batchSize",
+    "allowDiskUse",
+    "allowPartialResults",
+    "min",
+    "max",
+    "returnKey",
+    "showRecordId",
+    "noCursorTimeout",
+    "let",
+];
+
+/// The filter and the options of a `find` document.
+///
+/// The first version read `filter`, `sort`, `projection` and `limit` and
+/// dropped everything else in silence: a `skip` or a `hint` that did nothing
+/// gave a different result from the one asked for, with nothing to say so. And
+/// a `filter` that was not a document — a string, an array — read as NO filter,
+/// which is the whole collection: the widest possible answer to a typo. Now an
+/// option that `find` takes is passed on, one it does not take is refused by
+/// name, and a filter must be a document.
+fn find_parts(doc: &Document) -> anyhow::Result<(Document, mongodb::options::FindOptions)> {
+    let filter = match doc.get("filter") {
+        None | Some(Bson::Null) => Document::new(),
+        Some(Bson::Document(d)) => d.clone(),
+        Some(other) => anyhow::bail!("'filter' must be a document, not {other}"),
+    };
+    let mut rest = Document::new();
+    let mut unknown = Vec::new();
+    for (k, v) in doc {
+        match k.as_str() {
+            "find" | "filter" | "$db" => {}
+            k if FIND_OPTIONS.contains(&k) => {
+                rest.insert(k, v.clone());
+            }
+            k => unknown.push(k.to_string()),
+        }
+    }
+    if !unknown.is_empty() {
+        anyhow::bail!(
+            "find does not take {} — it takes filter, {}",
+            unknown.iter().map(|k| format!("'{k}'")).collect::<Vec<_>>().join(", "),
+            FIND_OPTIONS.join(", ")
+        );
+    }
+    // `maxTimeMS` is the command's name and milliseconds are its unit;
+    // `FindOptions` reads neither, so it is taken here.
+    let max_time = match rest.remove("maxTimeMS") {
+        None => None,
+        Some(b) => match b {
+            Bson::Int32(n) if n >= 0 => Some(Duration::from_millis(n as u64)),
+            Bson::Int64(n) if n >= 0 => Some(Duration::from_millis(n as u64)),
+            Bson::Double(n) if n >= 0.0 => Some(Duration::from_millis(n as u64)),
+            other => anyhow::bail!("'maxTimeMS' must be a number of milliseconds, not {other}"),
+        },
+    };
+    let mut options: mongodb::options::FindOptions =
+        mongodb::bson::from_document(rest).map_err(|e| anyhow::anyhow!("a find option is not right: {e}"))?;
+    options.max_time = max_time;
+    Ok((filter, options))
+}
+
 /// The suffix mongo puts after a field in a DERIVED index name: the direction for a numeric key (`1`/`-1`),
 /// else the index TYPE as a string (`"text"`, `"2dsphere"`, `hashed`). Only used when the server returned an
 /// index with no explicit name.
@@ -734,6 +935,11 @@ fn bson_key_suffix(v: &Bson) -> String {
 
 #[async_trait]
 impl Connection for MongoConnection {
+    /// Stopped by dropping the statement: the driver closes a pooled connection whose operation is dropped mid-flight, and checks out a fresh one next time.
+    fn cancel_by_drop(&self) -> bool {
+        true
+    }
+
     /// `currentOp`, as a table of operations.
     ///
     /// Run against the ADMIN database, which is where the command lives — the
@@ -954,13 +1160,24 @@ impl Connection for MongoConnection {
     }
 
     async fn plan_row(&mut self, plan: &RowPlan) -> anyhow::Result<String> {
+        // Checked here so a refusal comes before the write, not after it.
+        refuse_synthetic(plan)?;
+        // Built with every VALUE replaced by `?`, the way the SQL drivers bind
+        // theirs. This text is what the audit log keeps for a row edit, and the
+        // log is promised to hold the shape of the write and not the values:
+        // the first version put the whole document there, a password field and
+        // all, on the one path the redactor was told it need not look at.
+        // Every value is still converted, so a value that cannot be one fails
+        // here as it would on the write.
+        let _ = row_documents(plan)?;
+        let shape = shape_plan(plan);
         if plan.mode()? == crate::spec::RowMode::Insert {
-            let d = mongodb::bson::to_bson(&new_document(plan)?)
+            let d = mongodb::bson::to_bson(&new_document(&shape)?)
                 .map(|b| b.to_string())
                 .unwrap_or_default();
             return Ok(format!("db.{}.insertOne({})", plan.obj.name, d));
         }
-        let (filter, update) = row_documents(plan)?;
+        let (filter, update) = row_documents(&shape)?;
         Ok(if plan.delete {
             format!("db.{}.deleteOne({})", plan.obj.name, filter)
         } else {
@@ -997,7 +1214,16 @@ impl Connection for MongoConnection {
                 .map_err(|e| anyhow::anyhow!("{e}"))?
                 .deleted_count
         } else {
-            coll.update_one(filter, set_document(plan)?)
+            // The values keep the BSON type the field already has. A grid cell
+            // is a number, and a number from JSON comes back as an Int32 when
+            // it fits one — so saving `5` into an Int64 field changed the
+            // field's type, and the next reader with a 64-bit schema broke.
+            let mut set = new_document(plan)?;
+            let names: Document = set.keys().map(|k| (k.clone(), Bson::Int32(1))).collect();
+            if let Ok(Some(original)) = coll.find_one(filter.clone()).projection(names).await {
+                keep_types(&mut set, &original);
+            }
+            coll.update_one(filter, mongodb::bson::doc! { "$set": set })
                 .await
                 .map_err(|e| anyhow::anyhow!("{e}"))?
                 .matched_count
@@ -1119,6 +1345,70 @@ impl ResultStream for MongoCursorStream {
 mod tests {
     use super::*;
 
+    fn doc(j: serde_json::Value) -> Document {
+        match Bson::try_from(j).unwrap() {
+            Bson::Document(d) => d,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Every option `find` takes is passed on; one it does not take is refused
+    /// by name; a filter that is not a document is refused, not read as none.
+    #[test]
+    fn find_takes_its_options_and_refuses_others() {
+        let (filter, o) = find_parts(&doc(serde_json::json!({
+            "find": "t", "filter": {"a": 1}, "skip": 5, "limit": 10,
+            "hint": {"a": 1}, "collation": {"locale": "fr"}, "maxTimeMS": 500
+        })))
+        .unwrap();
+        assert_eq!(filter.get_i32("a").unwrap(), 1);
+        assert_eq!(o.skip, Some(5));
+        assert_eq!(o.limit, Some(10));
+        assert!(o.hint.is_some());
+        assert_eq!(o.collation.unwrap().locale, "fr");
+        assert_eq!(o.max_time, Some(Duration::from_millis(500)));
+
+        let e = find_parts(&doc(serde_json::json!({"find": "t", "skp": 5}))).unwrap_err().to_string();
+        assert!(e.contains("'skp'"), "{e}");
+        let e = find_parts(&doc(serde_json::json!({"find": "t", "filter": "a = 1"}))).unwrap_err().to_string();
+        assert!(e.contains("must be a document"), "{e}");
+        // No filter is still the whole collection, on purpose.
+        assert!(find_parts(&doc(serde_json::json!({"find": "t"}))).unwrap().0.is_empty());
+    }
+
+    /// A saved number keeps the field's width, and bytes stay bytes.
+    #[test]
+    fn a_saved_value_keeps_the_fields_type() {
+        let original = mongodb::bson::doc! { "n": 7_i64, "f": 1.5, "s": "x" };
+        let mut set = mongodb::bson::doc! { "n": 5_i32, "f": 2_i32, "s": 3_i32 };
+        keep_types(&mut set, &original);
+        assert_eq!(set.get("n"), Some(&Bson::Int64(5)));
+        assert_eq!(set.get("f"), Some(&Bson::Double(2.0)));
+        assert_eq!(set.get("s"), Some(&Bson::Int32(3)), "a different kind is written as typed");
+        let b = json_to_bson(&serde_json::json!({"b64": "AAE=", "len": 2})).unwrap();
+        assert!(matches!(b, Bson::Binary(ref bin) if bin.bytes == [0, 1]), "{b:?}");
+    }
+
+    /// The text a row edit is logged under holds no value, and `_document`
+    /// is not a field to write.
+    #[test]
+    fn a_row_edit_is_logged_without_its_values() {
+        let plan: RowPlan = serde_json::from_value(serde_json::json!({
+            "obj": {"name": "users"},
+            "key": [["_id", {"__oid": "65f000000000000000000001"}]],
+            "set": [["password", "hunter22"]]
+        }))
+        .unwrap();
+        let shape = shape_plan(&plan);
+        let (filter, update) = row_documents(&shape).unwrap();
+        assert!(!filter.contains("6500000"), "{filter}");
+        assert!(!update.contains("hunter22"), "{update}");
+        assert!(update.contains("password"), "{update}");
+        let mut bad = plan.clone();
+        bad.set = vec![("_document".into(), serde_json::json!({}))];
+        assert!(refuse_synthetic(&bad).is_err());
+    }
+
     #[test]
     fn the_columns_are_the_union_of_the_sample() {
         use mongodb::bson::doc;
@@ -1184,5 +1474,49 @@ mod tests {
                 port: Some(27017)
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod field_ops_tests {
+    use super::*;
+
+    fn op(name: &str) -> &'static crate::spec::DdlOp {
+        MONGO_DDL_OPS.iter().find(|o| o.op == name).unwrap()
+    }
+
+    /// What a client does with a template: fill the holes. The result must
+    /// be a command document the driver reads, and the destructive ones must
+    /// be asked about.
+    fn fill(t: &str, holes: &[(&str, &str)]) -> String {
+        let mut out = t.to_string();
+        for (k, v) in holes {
+            out = out.replace(&format!("{{{k}}}"), v);
+        }
+        out
+    }
+
+    #[test]
+    fn the_field_ops_are_command_documents() {
+        let add = fill(op("add_field").template, &[("table", "t"), ("field", "score"), ("value", "0")]);
+        let v: serde_json::Value = serde_json::from_str(&add).unwrap();
+        assert_eq!(v["updates"][0]["u"]["$set"]["score"], 0);
+        assert_eq!(v["updates"][0]["q"]["score"]["$exists"], false);
+        let ren = fill(op("rename_field").template, &[("table", "t"), ("column", "note"), ("to", "notes")]);
+        let v: serde_json::Value = serde_json::from_str(&ren).unwrap();
+        assert_eq!(v["updates"][0]["u"]["$rename"]["note"], "notes");
+        let rm = fill(op("remove_field").template, &[("table", "t"), ("column", "note")]);
+        serde_json::from_str::<serde_json::Value>(&rm).unwrap();
+    }
+
+    #[test]
+    fn removing_or_renaming_a_field_everywhere_is_asked_about() {
+        let d = MongoDriver;
+        let rm = fill(op("remove_field").template, &[("table", "t"), ("column", "note")]);
+        assert!(d.classify(&rm).is_some());
+        let ren = fill(op("rename_field").template, &[("table", "t"), ("column", "a"), ("to", "b")]);
+        assert!(d.classify(&ren).is_some());
+        let add = fill(op("add_field").template, &[("table", "t"), ("field", "x"), ("value", "1")]);
+        assert!(d.classify(&add).is_none(), "adding a field to the documents without it loses nothing");
     }
 }

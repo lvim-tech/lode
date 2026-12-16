@@ -374,12 +374,57 @@ impl PgConnection {
 
     /// Run a statement via the simple (text) protocol, collecting typed-as-text rows.
     async fn simple(&self, sql: &str) -> anyhow::Result<(Vec<Column>, Vec<Vec<Value>>, Option<u64>)> {
-        let msgs = self.client.simple_query(sql).await.map_err(pg_error)?;
+        let (c, r, a, _) = self.simple_within(sql, None).await?;
+        Ok((c, r, a))
+    }
+
+    /// `simple`, holding each result set only while it fits in `limit` bytes.
+    ///
+    /// The messages are read as a STREAM (`simple_query_raw`): the collected
+    /// `simple_query` held the whole answer in memory before this saw a row,
+    /// so a `SELECT *` of a large table took the engine down however the rows
+    /// were kept afterwards. Rows past the budget are read off the wire and
+    /// dropped rather than the stream being abandoned, so the statements after
+    /// it still complete and the LAST result set is still the one shown; each
+    /// result set starts its own budget.
+    async fn simple_within(
+        &self,
+        sql: &str,
+        limit: Option<usize>,
+    ) -> anyhow::Result<(Vec<Column>, Vec<Vec<Value>>, Option<u64>, super::buffered::RowBudget)> {
+        use futures_util::StreamExt as _;
+        let stream = self.client.simple_query_raw(sql).await.map_err(pg_error)?;
+        futures_util::pin_mut!(stream);
+        let mut budget = super::buffered::RowBudget::of_bytes(limit);
         let mut columns: Vec<Column> = Vec::new();
         let mut rows: Vec<Vec<Value>> = Vec::new();
         let mut affected: Option<u64> = None;
-        for msg in msgs {
+        // Whether any statement was a query. Its column list arrives as a
+        // RowDescription before any row — and is the only thing that arrives
+        // for a query that matched nothing. Reading the columns off the first
+        // ROW left an empty SELECT with no headings at all, reported as
+        // "0 affected", as if it had been an UPDATE.
+        let mut query = false;
+        while let Some(msg) = stream.next().await {
+            let msg = msg.map_err(pg_error)?;
             match msg {
+                SimpleQueryMessage::RowDescription(cols) => {
+                    // A new result set. Several statements in one text answer
+                    // with several, each with its own columns; the LAST query
+                    // is what is shown (a statement after it that changed rows
+                    // has no result set, and leaves it standing, as before).
+                    // Mixing them put one set's rows under the other's headings.
+                    columns = cols
+                        .iter()
+                        .map(|c| Column {
+                            name: c.name().to_string(),
+                            type_name: String::new(),
+                        })
+                        .collect();
+                    rows.clear();
+                    budget = super::buffered::RowBudget::of_bytes(limit);
+                    query = true;
+                }
                 SimpleQueryMessage::Row(row) => {
                     if columns.is_empty() {
                         columns = row
@@ -398,17 +443,21 @@ impl PgConnection {
                             None => Value::Null,
                         });
                     }
-                    rows.push(out);
+                    if budget.take(&out) {
+                        rows.push(out);
+                    }
+                    query = true;
                 }
                 SimpleQueryMessage::CommandComplete(n) => affected = Some(n),
                 _ => {}
             }
         }
-        // A statement that returned rows is a query, not an affected-count op.
-        if !rows.is_empty() {
+        // A statement that returned rows (or a row description) is a query,
+        // not an affected-count op.
+        if query {
             affected = None;
         }
-        Ok((columns, rows, affected))
+        Ok((columns, rows, affected, budget))
     }
 }
 
@@ -739,7 +788,8 @@ impl Connection for PgConnection {
     }
 
     async fn execute(&mut self, stmt: &str) -> anyhow::Result<Box<dyn ResultStream>> {
-        let (mut columns, rows, affected) = self.simple(stmt).await?;
+        let limit = super::buffered::RowBudget::new().bytes();
+        let (mut columns, rows, affected, budget) = self.simple_within(stmt, limit).await?;
         // Recover column TYPES via an extended-protocol describe — the simple/text protocol reports names
         // only, so `simple` leaves `type_name` empty. Only the user-query path pays this extra round trip
         // (the catalog helpers call `simple` directly and do not need types). Best-effort: a multi-statement
@@ -753,7 +803,7 @@ impl Connection for PgConnection {
                 }
             }
         }
-        Ok(Box::new(super::buffered::BufferedStream::new(columns, rows, affected)))
+        Ok(Box::new(super::buffered::BufferedStream::new(columns, rows, affected).cut(&budget)))
     }
 
     async fn plan_row(&mut self, plan: &RowPlan) -> anyhow::Result<String> {

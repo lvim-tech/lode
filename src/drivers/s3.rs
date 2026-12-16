@@ -24,12 +24,9 @@
 
 use async_trait::async_trait;
 
-use crate::driver::{Connection, Driver, ResultStream};
+use crate::driver::{Connection, Driver};
 use crate::net::NetContext;
-use crate::spec::{
-    AuthKind, Caps, Column, ConnSpec, DriverMeta, Index, Node, ObjRef, ParamSpec, ParamType,
-    RowOutcome, RowPlan, TableColumn, Value,
-};
+use crate::spec::{AuthKind, Caps, Column, ConnSpec, DriverMeta, ParamSpec, ParamType, Value};
 
 const PARAMS: &[ParamSpec] = &[
     ParamSpec {
@@ -566,9 +563,10 @@ mod tests {
     /// driver says it has no server-side time window.
     #[test]
     fn it_declares_what_it_is_not() {
-        assert!(!META.caps.sql);
-        assert!(META.caps.kv);
-        assert!(!META.caps.edit);
+        // Checked at compile time: `META` is a const.
+        const { assert!(!META.caps.sql) };
+        const { assert!(META.caps.kv) };
+        const { assert!(!META.caps.edit) };
         assert_eq!(META.time_filter, "");
         assert_eq!(META.hint, "ls");
     }

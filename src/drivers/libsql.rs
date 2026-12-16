@@ -200,7 +200,7 @@ pub fn parse_pipeline(v: &serde_json::Value) -> anyhow::Result<(Vec<Column>, Vec
     let rows = result
         .get("rows")
         .and_then(|r| r.as_array())
-        .map(|rows| rows.iter().map(|row| read_row(row)).collect())
+        .map(|rows| rows.iter().map(read_row).collect())
         .unwrap_or_default();
     Ok((columns, rows))
 }
@@ -423,8 +423,9 @@ mod tests {
     /// this will say so by failing.
     #[tokio::test]
     async fn it_edits_rows_for_as_long_as_every_connection_is_a_sqlite_one() {
-        assert!(META.caps.edit);
-        assert!(META.caps.sql);
+        // Checked at compile time: `META` is a const.
+        const { assert!(META.caps.edit) };
+        const { assert!(META.caps.sql) };
         let remote = LibsqlDriver::new()
             .connect(
                 &spec_with(json!({ "url": "libsql://db-org.turso.io", "token": "t" })),

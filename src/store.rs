@@ -28,6 +28,11 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value as Json};
 
+/// "This approval row is for that statement": `?1` is its digest, `?2` its text.
+/// A row with a digest is matched by it; a row from before digests kept the
+/// full text, and is matched by that.
+const SAME_STATEMENT: &str = "(digest = ?1 OR (digest IS NULL AND statement = ?2))";
+
 /// The schema version stamped into `user_version`. It matches the version the
 /// Lua store reached, so a database written by either side reads the same.
 const SCHEMA_VERSION: i64 = 2;
@@ -51,8 +56,9 @@ pub(crate) fn data_dir() -> anyhow::Result<PathBuf> {
     // A rule here rather than a reminder in each test, because the next test
     // that constructs a Server will be written by somebody who has not read
     // this comment.
-    #[cfg(test)]
-    {
+    // `cfg!` rather than `#[cfg]`: the same rule, without the rest of the
+    // function becoming unreachable code in a test build.
+    if cfg!(test) {
         return Ok(std::env::temp_dir().join(format!("lode-test-store-{}", std::process::id())));
     }
     #[cfg(not(test))]
@@ -64,6 +70,69 @@ pub(crate) fn data_dir() -> anyhow::Result<PathBuf> {
     }
     let home = std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("neither $LODE_DATA_DIR nor $HOME is set"))?;
     Ok(PathBuf::from(home).join(".local/share/lode"))
+}
+
+/// Owner-only permissions on the data dir and the database, before it opens.
+///
+/// The file holds every saved connection's host, user and template, the
+/// statement history and the audit log. Under a default umask SQLite creates
+/// it 0644 in a 0755 directory — readable by every account on the machine.
+/// The file is created here with 0600 first (an existing one is narrowed), so
+/// the `-wal` and `-shm` SQLite makes next inherit the database's mode; ones
+/// left over from an older build are narrowed too. Best effort: a data dir on
+/// a filesystem without Unix modes must still open.
+#[cfg(unix)]
+fn private_files(dir: &Path, db: &Path) {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    let _ = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(db);
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let mut name = db.as_os_str().to_owned();
+        name.push(suffix);
+        let f = PathBuf::from(name);
+        if f.exists() {
+            let _ = std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn private_files(_dir: &Path, _db: &Path) {}
+
+/// A stable digest of a statement's exact text.
+///
+/// What an approval is matched by once its stored text is redacted: the person
+/// saw `PASSWORD '<redacted>'`, and the yes must still be for the ONE password
+/// the agent asked with, not for any statement that redacts to the same text.
+fn digest(statement: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(statement.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// How long history and audit rows are kept, in days. `None` is for ever.
+///
+/// `LODE_HISTORY_KEEP_DAYS` and `LODE_AUDIT_KEEP_DAYS`. Unset, empty, `0` or
+/// not a number all mean "keep everything" — the quiet default here is the one
+/// that loses nothing, and a typo must not be what starts deleting a log.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Retention {
+    pub history_days: Option<u32>,
+    pub audit_days: Option<u32>,
+}
+
+impl Retention {
+    pub fn from_env() -> Retention {
+        let days = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|d| *d > 0)
+        };
+        Retention {
+            history_days: days("LODE_HISTORY_KEEP_DAYS"),
+            audit_days: days("LODE_AUDIT_KEEP_DAYS"),
+        }
+    }
 }
 
 /// The saved-state store. Cheap to clone; the SQLite handle is shared.
@@ -79,6 +148,7 @@ impl Store {
         let dir = data_dir()?;
         std::fs::create_dir_all(&dir).map_err(|e| anyhow::anyhow!("cannot create '{}': {e}", dir.display()))?;
         let path = dir.join("lode.db");
+        private_files(&dir, &path);
         let conn = Connection::open(&path).map_err(|e| anyhow::anyhow!("cannot open '{}': {e}", path.display()))?;
         // WAL so a second client reading while this one writes does not block,
         // and NORMAL sync because a lost history row after a power cut is not
@@ -86,6 +156,7 @@ impl Store {
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
         Self::apply_schema(&conn)?;
+        Self::prune(&conn, &Retention::from_env(), now());
         Ok(Store {
             conn: Arc::new(Mutex::new(conn)),
             path,
@@ -265,7 +336,8 @@ impl Store {
             -- that would rather not be logged cannot leave itself out. There is
             -- deliberately no method to delete from it: a log a client can wipe
             -- is a log of what that client chose to keep. Pruning it is the
-            -- person's business, with sqlite3 against their own file.
+            -- person's business: `LODE_AUDIT_KEEP_DAYS` (off by default, see
+            -- `Retention`), or sqlite3 against their own file.
             CREATE TABLE IF NOT EXISTS audit (
                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts          INTEGER,
@@ -304,8 +376,28 @@ impl Store {
         // older build has the table without them.
         Self::add_column(conn, "connections", "grp", "TEXT");
         Self::add_column(conn, "charts", "kind", "TEXT NOT NULL DEFAULT ''");
+        // The approval's statement is stored REDACTED; this is the digest of
+        // the exact text it was asked with, which is what it is matched by.
+        // NULL on rows from before, which kept the full text and are matched
+        // by it.
+        Self::add_column(conn, "approvals", "digest", "TEXT");
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(())
+    }
+
+    /// Drop history and audit rows older than the retention says, once, at open.
+    ///
+    /// Off unless somebody turned it on: a log that deletes itself by default
+    /// is a log nobody decided to shorten, so with nothing set every row stays,
+    /// as it always has. Best effort, like the pragmas above — a store that
+    /// could not be trimmed is still a store.
+    fn prune(conn: &Connection, keep: &Retention, now: i64) {
+        for (table, days) in [("history", keep.history_days), ("audit", keep.audit_days)] {
+            if let Some(days) = days {
+                let cutoff = now - (days as i64) * 86_400;
+                let _ = conn.execute(&format!("DELETE FROM {table} WHERE ts IS NOT NULL AND ts < ?1"), params![cutoff]);
+            }
+        }
     }
 
     /// Run `f` against the handle on a blocking thread.
@@ -709,13 +801,21 @@ impl Store {
         fingerprint: String,
         reason: Option<String>,
     ) -> anyhow::Result<(i64, String)> {
+        // Redacted like the audit log: the queue is shown to a person and kept
+        // in a file, and `ALTER USER … PASSWORD 'x'` is exactly what an agent
+        // gets sent to a person for. The reason is scrubbed of the same values.
+        let d = digest(&statement);
+        let (shown, secrets) = crate::audit::redact_with(&statement);
+        let reason = reason.map(|r| crate::audit::scrub(&r, &secrets));
         self.with(move |c| {
             let existing: Option<(i64, String)> = c
                 .query_row(
-                    "SELECT id, state FROM approvals WHERE statement = ?1 \
-                     AND ifnull(conn,'') = ifnull(?2,'') AND state IN ('pending','approved','denied') \
-                     ORDER BY id DESC LIMIT 1",
-                    params![statement, conn],
+                    &format!(
+                        "SELECT id, state FROM approvals WHERE {SAME_STATEMENT} \
+                         AND ifnull(conn,'') = ifnull(?3,'') AND state IN ('pending','approved','denied') \
+                         ORDER BY id DESC LIMIT 1"
+                    ),
+                    params![d, statement, conn],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
@@ -723,9 +823,9 @@ impl Store {
                 return Ok(found);
             }
             c.execute(
-                "INSERT INTO approvals (created, asker, conn, statement, fingerprint, reason, state) \
-                 VALUES (?1,?2,?3,?4,?5,?6,'pending')",
-                params![now(), asker, conn, statement, fingerprint, reason],
+                "INSERT INTO approvals (created, asker, conn, statement, fingerprint, reason, state, digest) \
+                 VALUES (?1,?2,?3,?4,?5,?6,'pending',?7)",
+                params![now(), asker, conn, shown, fingerprint, reason, d],
             )?;
             Ok((c.last_insert_rowid(), "pending".to_string()))
         })
@@ -744,13 +844,37 @@ impl Store {
         conn: Option<String>,
         statement: String,
     ) -> anyhow::Result<bool> {
+        let d = digest(&statement);
         self.with(move |c| {
             let n = c.execute(
-                "UPDATE approvals SET state = 'spent', decided = ?1 WHERE id = ?2 \
-                 AND state = 'approved' AND statement = ?3 AND ifnull(conn,'') = ifnull(?4,'')",
-                params![now(), id, statement, conn],
+                &format!(
+                    "UPDATE approvals SET state = 'spent', decided = ?5 WHERE id = ?4 \
+                     AND state = 'approved' AND {SAME_STATEMENT} AND ifnull(conn,'') = ifnull(?3,'')"
+                ),
+                params![d, statement, conn, id, now()],
             )?;
             Ok(n > 0)
+        })
+        .await
+    }
+
+    /// The newest APPROVED ask for exactly this statement on this connection.
+    ///
+    /// Matched here, by digest, rather than by the caller comparing texts from
+    /// `list_approvals`: the listed text is redacted, so it no longer equals
+    /// the statement that was asked with.
+    pub async fn approved_for(&self, conn: Option<String>, statement: String) -> anyhow::Result<Option<i64>> {
+        let d = digest(&statement);
+        self.with(move |c| {
+            Ok(c.query_row(
+                &format!(
+                    "SELECT id FROM approvals WHERE state = 'approved' AND {SAME_STATEMENT} \
+                     AND ifnull(conn,'') = ifnull(?3,'') ORDER BY id DESC LIMIT 1"
+                ),
+                params![d, statement, conn],
+                |r| r.get(0),
+            )
+            .optional()?)
         })
         .await
     }
@@ -1069,6 +1193,11 @@ impl Store {
         ms: Option<i64>,
         rows: Option<i64>,
     ) -> anyhow::Result<()> {
+        // Redacted the same way as the audit log. History is a client's
+        // convenience, sent by the client — and a client that records every
+        // statement verbatim puts `ALTER USER … PASSWORD 'x'` and `AUTH x` in a
+        // file the audit log was careful never to write them to.
+        let statement = crate::audit::redact(&statement);
         self.with(move |c| {
             c.execute(
                 "INSERT INTO history (conn, driver, statement, state, ms, \"rows\", ts) \
@@ -1192,6 +1321,11 @@ impl Store {
                     // rather than a constraint: adding a UNIQUE index here would
                     // silently drop two genuinely distinct runs that landed in
                     // the same second with the same text.
+                    //
+                    // An old client's history kept statements verbatim; they
+                    // are compared and stored the way `record_history` would
+                    // store them, redacted.
+                    let statement = crate::audit::redact(&statement);
                     let exists: bool = c.query_row(
                         "SELECT EXISTS(SELECT 1 FROM history WHERE ts IS ?1 AND statement = ?2)",
                         params![ts, statement],
@@ -1440,6 +1574,103 @@ mod tests {
             s.get_query("b".into(), "top".into()).await.unwrap().unwrap()["sql"],
             "SELECT 2"
         );
+    }
+
+    /// A password in a statement never reaches the history file, and the
+    /// statement around it is kept as it was.
+    #[tokio::test]
+    async fn history_keeps_no_credential() {
+        let (s, _dir) = temp_store("history-redact");
+        for stmt in ["ALTER USER bob PASSWORD 'hunter22'", "AUTH default hunter22"] {
+            s.record_history(None, None, stmt.into(), None, None, None).await.unwrap();
+        }
+        let got = s.list_history(None).await.unwrap();
+        for row in &got {
+            let st = row["statement"].as_str().unwrap();
+            assert!(!st.contains("hunter22"), "{st}");
+            assert!(st.contains("<redacted>"), "{st}");
+        }
+        assert_eq!(got[1]["statement"], "ALTER USER bob PASSWORD '<redacted>'");
+    }
+
+    /// An approval is SHOWN redacted but SPENT only on the exact statement it
+    /// was asked with: a different password that redacts to the same text is
+    /// a different question.
+    #[tokio::test]
+    async fn an_approval_is_redacted_and_bound_to_the_exact_text() {
+        let (s, _dir) = temp_store("approval-redact");
+        let asked = "ALTER USER bob PASSWORD 'hunter22'";
+        let other = "ALTER USER bob PASSWORD 'letmein'";
+        let (id, state) = s
+            .ask_approval("mcp".into(), Some("c".into()), asked.into(), "fp".into(), Some("because hunter22".into()))
+            .await
+            .unwrap();
+        assert_eq!(state, "pending");
+        let listed = s.list_approvals(None, 10).await.unwrap();
+        assert_eq!(listed[0]["statement"], "ALTER USER bob PASSWORD '<redacted>'");
+        assert!(!listed[0]["reason"].as_str().unwrap().contains("hunter22"));
+        // A second ask for the same text is the same row; another password is a new one.
+        assert_eq!(s.ask_approval("mcp".into(), Some("c".into()), asked.into(), "fp".into(), None).await.unwrap().0, id);
+        let (other_id, _) =
+            s.ask_approval("mcp".into(), Some("c".into()), other.into(), "fp".into(), None).await.unwrap();
+        assert_ne!(other_id, id);
+
+        assert!(s.decide_approval(id, true).await.unwrap());
+        assert_eq!(s.approved_for(Some("c".into()), other.into()).await.unwrap(), None);
+        assert_eq!(s.approved_for(Some("c".into()), asked.into()).await.unwrap(), Some(id));
+        assert!(!s.spend_approval(id, Some("c".into()), other.into()).await.unwrap());
+        assert!(s.spend_approval(id, Some("c".into()), asked.into()).await.unwrap());
+        assert!(!s.spend_approval(id, Some("c".into()), asked.into()).await.unwrap());
+    }
+
+    /// Retention deletes only what is older than it says, only in the table
+    /// it names, and nothing at all when it is not set.
+    #[tokio::test]
+    async fn retention_trims_only_what_it_was_asked_to() {
+        let (s, _dir) = temp_store("retention");
+        let now = 10_000_000;
+        {
+            let c = s.conn.lock().unwrap();
+            for ts in [now - 40 * 86_400, now - 5 * 86_400] {
+                c.execute("INSERT INTO history (statement, ts) VALUES ('x', ?1)", params![ts]).unwrap();
+                c.execute(
+                    "INSERT INTO audit (ts, path, statement, outcome) VALUES (?1, 'execute', 'x', 'applied')",
+                    params![ts],
+                )
+                .unwrap();
+            }
+            let count = |t: &str| -> i64 { c.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0)).unwrap() };
+            Store::prune(&c, &Retention::default(), now);
+            assert_eq!((count("history"), count("audit")), (2, 2), "nothing set, nothing deleted");
+            Store::prune(&c, &Retention { history_days: Some(30), audit_days: None }, now);
+            assert_eq!((count("history"), count("audit")), (1, 2));
+            Store::prune(&c, &Retention { history_days: None, audit_days: Some(3) }, now);
+            assert_eq!((count("history"), count("audit")), (1, 0));
+        }
+    }
+
+    /// The store is owner-only: the dir 0700, the database 0600 before
+    /// SQLite ever writes to it.
+    #[cfg(unix)]
+    #[test]
+    fn the_store_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lode-store-test-perm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let db = dir.join("lode.db");
+        let _ = std::fs::remove_file(&db);
+        private_files(&dir, &db);
+        let conn = Connection::open(&db).unwrap();
+        let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        Store::apply_schema(&conn).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&db), 0o600);
+        let wal = dir.join("lode.db-wal");
+        if wal.exists() {
+            assert_eq!(mode(&wal), 0o600);
+        }
     }
 
     #[tokio::test]

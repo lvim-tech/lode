@@ -242,8 +242,20 @@ async fn request(l: &mut Link, method: &str, params: Value) -> Result<Value> {
 /// schedule, so a link that was good an hour ago may be a closed socket now —
 /// and that is a reconnect, not a failure to report.
 async fn call(method: &str, params: Value) -> Result<Value> {
+    // Bounded: this runs under the one link's lock, so an agent that accepts a
+    // request and never answers it would otherwise stall every secret lookup —
+    // and so every connect that uses one — for as long as the engine runs. A
+    // link that timed out is dropped: whatever it answers later is not wanted.
     let cell = link();
     let mut guard = cell.lock().await;
+    let r = crate::net::within(format!("lvim-keyring ({method})"), call_on(&mut guard, method, params)).await;
+    if r.as_ref().is_err_and(|e| e.to_string().contains("timed out after")) {
+        *guard = None;
+    }
+    r
+}
+
+async fn call_on(guard: &mut Option<Link>, method: &str, params: Value) -> Result<Value> {
     if guard.is_none() {
         *guard = Some(open().await?);
     }

@@ -531,7 +531,8 @@ mod tests {
     /// the connections.
     #[test]
     fn it_does_not_claim_to_be_sql() {
-        assert!(!META.caps.sql);
+        // Checked at compile time: `META` is a const.
+        const { assert!(!META.caps.sql) };
         assert!(META.time_filter.contains("range(start:"));
         assert!(!META.time_filter.contains("{col}"));
     }

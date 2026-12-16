@@ -24,6 +24,16 @@ use crate::spec::{ProxyKind, ProxySpec};
 
 /// Connect to `host:port` THROUGH the proxy, and hand back the stream.
 pub async fn dial(spec: &ProxySpec, host: &str, port: u16) -> anyhow::Result<TcpStream> {
+    // The dial AND the handshake under one limit: a proxy that accepts and
+    // then never answers the greeting is as stuck as one that is not there.
+    crate::net::within(
+        format!("the {} proxy at {}:{}", spec.kind.label(), spec.host, spec.port),
+        dial_unbounded(spec, host, port),
+    )
+    .await
+}
+
+async fn dial_unbounded(spec: &ProxySpec, host: &str, port: u16) -> anyhow::Result<TcpStream> {
     let at = format!("{}:{}", spec.host, spec.port);
     let mut s = TcpStream::connect(&at)
         .await

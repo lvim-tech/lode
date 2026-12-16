@@ -80,6 +80,10 @@ impl Profile {
 #[derive(Clone)]
 pub struct Credentials {
     pub access_key_id: String,
+    // Resolved and carried so a signer has it; nothing in the engine signs
+    // with an access PROFILE yet (`access.test` reports only the key's tail),
+    // which is the one reason it is unread.
+    #[allow(dead_code)]
     pub secret_access_key: String,
     pub session_token: Option<String>,
     /// From the profile, if it names one. A client may still override it.
@@ -193,28 +197,6 @@ pub fn parse(text: &str, source: &str, strip_profile_prefix: bool) -> Vec<Profil
     out
 }
 
-/// Every profile the two files describe, merged by name.
-///
-/// `~/.aws/credentials` wins a clash key by key, which is what the AWS tools do
-/// and, more to the point, is what somebody means when they put a key in the
-/// credentials file and everything else in the config file.
-pub fn profiles() -> Vec<Profile> {
-    let mut merged: BTreeMap<String, Profile> = BTreeMap::new();
-    for (path, strip) in [(config_path(), true), (credentials_path(), false)] {
-        let Some(path) = path else { continue };
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        for p in parse(&text, &path.display().to_string(), strip) {
-            let e = merged.entry(p.name.clone()).or_insert_with(|| Profile {
-                name: p.name.clone(),
-                source: p.source.clone(),
-                keys: BTreeMap::new(),
-            });
-            e.source = p.source.clone();
-            e.keys.extend(p.keys);
-        }
-    }
-    merged.into_values().collect()
-}
 
 /// Resolve one profile to credentials.
 ///
@@ -304,8 +286,13 @@ async fn credential_process(cmd: &str) -> anyhow::Result<Credentials> {
     })
 }
 
-/// Read the two files from explicit paths — what the tests use, and what a
-/// client importing from somewhere unusual would use.
+/// Every profile the two files describe, merged by name, read from explicit
+/// paths (the server passes the defaults, `config_path` / `credentials_path`,
+/// when a client names none).
+///
+/// `~/.aws/credentials` wins a clash key by key, which is what the AWS tools do
+/// and, more to the point, is what somebody means when they put a key in the
+/// credentials file and everything else in the config file.
 pub fn profiles_from(config: Option<&Path>, credentials: Option<&Path>) -> Vec<Profile> {
     let mut merged: BTreeMap<String, Profile> = BTreeMap::new();
     for (path, strip) in [(config, true), (credentials, false)] {

@@ -295,7 +295,32 @@ use serde_json::json;
 ///     column that wanted `2`: `INTEGER`, `int8`, `Int64` and `NUMBER(38,0)`
 ///     are one answer written four ways, and the engine already knows which.
 ///     Additive: one more field on a row that had four.
-pub const PROTO: u32 = 28;
+/// 29. A line that is not a request but carries an integer `id` is ANSWERED:
+///     `{ id, ok: false, error: "malformed request: …" }`. It used to be
+///     dropped, and a client waiting on that id waited for ever. Additive: a
+///     client that never sends one never sees one. Also new, all within the
+///     existing shapes: a first-seen SSH host key is reported on `daemon.log`
+///     (level `warn`, with its fingerprint) and in the audit log under the path
+///     `ssh.host_key`; history and approvals are stored redacted; and a connect
+///     gives up after `LODE_CONNECT_TIMEOUT` seconds (30 by default).
+///
+///     And on the call path: `query.page` answers carry `truncated` — `null`,
+///     or the words saying a result was cut at `LODE_MAX_RESULT_MB` (512 by
+///     default, 0 = off), in which case `total` is `null` too, because what
+///     was read is not the size of the result. A page holds at most 50 000
+///     rows however many were asked for. `LODE_STATEMENT_TIMEOUT` (seconds,
+///     off by default) fails a statement that runs past it. `query.cancel` and
+///     `conn.disconnect` now stop a statement on every driver that can be
+///     stopped (sqlite and duckdb interrupt it; the HTTP and multiplexed ones
+///     drop it), and a call cancelled while queued never reaches the
+///     database. All additive: a client that ignores `truncated` shows the
+///     rows it got, as before.
+/// 30. `conn.parse_url {url}` → `{driver, spec: {params, auth, tls?}, notes,
+///     has_password}`: a connection URL (postgres://, mysql://, mongodb://,
+///     rediss://, sqlserver://, JDBC, sqlite:…) read into what the connection
+///     form fills in. Pure — nothing is dialled or stored; what the URL had
+///     that a spec cannot carry is said in `notes`. Additive.
+pub const PROTO: u32 = 30;
 
 /// One decoded incoming request.
 #[derive(Debug, Deserialize)]
@@ -316,7 +341,44 @@ pub fn response_err(id: u64, error: &str) -> String {
     json!({ "id": id, "ok": false, "error": error }).to_string()
 }
 
+/// The answer to a line that did not decode as a `Request`, if it has one.
+///
+/// A client that sent `{"id":7,"method":…}` with a wrong-typed field waits for
+/// id 7 forever if the line is just dropped. So when an integer `id` can be
+/// pulled out of the line, it gets an error naming what was wrong; a line with
+/// no usable id has nobody to answer and stays unanswered.
+pub fn reject_malformed(line: &str, why: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let id = v.get("id")?.as_u64()?;
+    Some(response_err(id, &format!("malformed request: {why}")))
+}
+
 /// Serialize a notification line (no id).
 pub fn notification(method: &str, params: serde_json::Value) -> String {
     json!({ "method": method, "params": params }).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_malformed_request_with_an_id_is_answered() {
+        // `method` is a number: the line is JSON, the request is not.
+        let line = r#"{"id":7,"method":3}"#;
+        let why = serde_json::from_str::<Request>(line).unwrap_err().to_string();
+        let reply: serde_json::Value =
+            serde_json::from_str(&reject_malformed(line, &why).unwrap()).unwrap();
+        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["ok"], false);
+        assert!(reply["error"].as_str().unwrap().starts_with("malformed request"));
+    }
+
+    #[test]
+    fn a_line_without_an_id_has_nobody_to_answer() {
+        assert!(reject_malformed("not json", "x").is_none());
+        assert!(reject_malformed(r#"{"method":"ping"}"#, "x").is_none());
+        assert!(reject_malformed(r#"{"id":"7"}"#, "x").is_none());
+        assert!(reject_malformed(r#"{"id":-1}"#, "x").is_none());
+    }
 }

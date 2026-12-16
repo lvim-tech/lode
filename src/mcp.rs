@@ -144,9 +144,7 @@ impl Mcp {
 
         // A notification has no id and gets no answer. `notifications/initialized`
         // is the one that matters; answering it would be a protocol error.
-        if req.get("id").is_none() {
-            return None;
-        }
+        req.get("id")?;
 
         match method.as_str() {
             "initialize" => Some(ok_reply(
