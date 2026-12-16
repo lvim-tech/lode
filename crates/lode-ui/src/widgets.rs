@@ -94,6 +94,12 @@ pub fn btn(
     label: impl Into<SharedString>,
     kind: Btn,
 ) -> Stateful<Div> {
+    btn_bare(t, ms, id, kind).child(label.into())
+}
+
+/// `btn` with nothing in it yet, for a button whose content is more than one
+/// string — an icon drawn in the icon font beside its words.
+pub fn btn_bare(t: &Theme, ms: Metrics, id: impl Into<SharedString>, kind: Btn) -> Stateful<Div> {
     let base = div()
         .id(id.into())
         .flex()
@@ -101,10 +107,9 @@ pub fn btn(
         .justify_center()
         .flex_none()
         .h(px(ms.control_h()))
-        .px_2()
+        .px(px(ms.btn_pad()))
         .cursor_pointer()
-        .text_size(ms.small())
-        .child(label.into());
+        .text_size(ms.small());
     match kind {
         // The INK IS PICKED for whatever the button is filled with — see
         // `Theme::on`. Assuming `inverted` is right for every fill is what
@@ -117,12 +122,15 @@ pub fn btn(
             .text_color(t.on(t.accent()))
             .hover(|d| d.bg(Theme::mix(t.fg(), t.accent(), 0.18)))
             .active(|d| d.bg(t.accent())),
+        // A HAIRLINE at rest, the stronger line under the pointer, the
+        // chosen-row fill while pressed: three states, each a step, none of
+        // them the accent — that belongs to the primary beside it.
         Btn::Secondary => base
             .border_1()
-            .border_color(t.divider())
+            .border_color(t.border_subtle())
             .text_color(t.fg())
-            .hover(|d| d.bg(t.hover_mark()).border_color(t.accent()))
-            .active(|d| d.bg(t.selected_mark())),
+            .hover(|d| d.bg(t.hover_mark()).border_color(t.border_strong()))
+            .active(|d| d.bg(t.selected_mark()).border_color(t.border_strong())),
         Btn::Quiet => base
             .text_color(t.muted())
             .hover(|d| d.bg(t.hover_mark()).text_color(t.fg()))
@@ -154,6 +162,124 @@ pub fn btn(
     }
 }
 
+/// A control INSIDE something that is itself clickable — the ✎ and × on a
+/// connection row, the arrow on a table, a tab's ×, a tile's resize grip.
+///
+/// gpui hands a mouse event to every hitbox under the pointer, the row behind
+/// as well as the control in front, so without this the ✎ edited the
+/// connection AND connected to it, a tab's × switched to the tab before
+/// closing it, and the grip started a move as well as a resize. Each of those
+/// was written as one more `div().id(…).cursor_pointer()`, and each forgot the
+/// one line that stops the click going through.
+///
+/// `block_mouse_except_scroll` rather than `occlude`: both make the hitbox
+/// behind report "not hovered", which is what stops its click, but `occlude`
+/// also swallows the wheel — and these controls sit in scrolling lists, where
+/// a list that stops scrolling whenever the pointer rests on a × is a list
+/// that feels stuck.
+///
+/// The guardrail `a_click_inside_a_clickable_row_stops_there` reads the source
+/// for a handler on a child of a handler without one of these.
+pub fn action(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
+    div().id(id).flex_none().cursor_pointer().block_mouse_except_scroll()
+}
+
+/// The pointer, followed for a DRAG wherever it goes in the window.
+///
+/// An element's own `on_mouse_move` / `on_mouse_up` run only while that
+/// element is HOVERED, and "hovered" is false whenever anything in front of it
+/// blocks the pointer — an `action`, the menu, a tooltip — or the pointer has
+/// left it. So a drag that was released over a ×, or outside the canvas it
+/// started on, never heard the release and stayed stuck to the pointer.
+///
+/// These are window listeners instead, registered while painting, which is
+/// what gpui's own scrollbars do: they see every move and every release. Each
+/// handler checks whether ITS drag is on, so an idle one costs a comparison.
+/// Draw ONE per drag state — two of them following the same flag would both
+/// act on it.
+pub fn follow_pointer(
+    on_move: impl Fn(&gpui::MouseMoveEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    on_up: impl Fn(&gpui::MouseUpEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            window.on_mouse_event(move |ev: &gpui::MouseMoveEvent, phase, window, cx| {
+                if phase == gpui::DispatchPhase::Bubble {
+                    on_move(ev, window, cx);
+                }
+            });
+            window.on_mouse_event(move |ev: &gpui::MouseUpEvent, phase, window, cx| {
+                if phase == gpui::DispatchPhase::Bubble && ev.button == gpui::MouseButton::Left {
+                    on_up(ev, window, cx);
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
+/// A HANDLE to drag a width by: a strip wide enough to aim at, drawn as one
+/// hairline — or as nothing, with `line: false`, where the edge beside it is
+/// already a line (the panel's own border) and a second one would make the
+/// seam two lines thick. The accent shows under the pointer either way.
+///
+/// It was a three-pixel bar in the divider colour, between every pair of
+/// columns in the grid header and beside the panel's own border: the heaviest
+/// lines on the screen were the ones nobody needed to see until they reached
+/// for them.
+pub fn grip(t: &Theme, id: impl Into<SharedString>, line: bool) -> Stateful<Div> {
+    let id: SharedString = id.into();
+    let group = SharedString::from(format!("{id}-g"));
+    let (rest, on) = (if line { t.border_subtle() } else { gpui::transparent_black().into() }, t.accent());
+    div()
+        .id(id)
+        .group(group.clone())
+        .flex()
+        .justify_center()
+        .w(px(GRIP_W))
+        .h_full()
+        .flex_none()
+        .cursor_col_resize()
+        .child(div().w(px(HAIRLINE)).h_full().bg(rest).group_hover(group, move |d| d.bg(on)))
+}
+
+/// The width of a line: every border, rule and seam is this.
+pub const HAIRLINE: f32 = 1.0;
+/// The width of the mark on the CHOSEN row, tab or category — the only line
+/// heavier than a hairline, because it is the one that answers "where am I".
+pub const EDGE: f32 = 2.0;
+/// How wide a drag handle is to the pointer, whatever is drawn in it.
+pub const GRIP_W: f32 = 5.0;
+
+/// The mark on the chosen row, tab or entry: an `EDGE`-wide accent on its
+/// leading side, and the same width in nothing when it is not chosen — so the
+/// chosen one is not two pixels wider than its neighbours and nothing shifts
+/// as the choice moves.
+pub fn edge<E: Styled>(d: E, t: &Theme, on: bool) -> E {
+    let c: Rgba = if on { t.accent() } else { gpui::transparent_black().into() };
+    d.border_l(px(EDGE)).border_color(c)
+}
+
+/// A hairline along the bottom of a `relative` parent, over whatever its
+/// border is doing — see the grid's rows.
+pub fn rule_under(c: Rgba) -> Div {
+    div().absolute().bottom_0().left_0().right_0().h(px(HAIRLINE)).bg(c)
+}
+
+/// `edge` in a colour of the caller's — the error edge on a failed toast, or
+/// a row's own colour where it has none.
+pub fn edge_colour<E: Styled>(d: E, c: Rgba) -> E {
+    d.border_l(px(EDGE)).border_color(c)
+}
+
+/// `edge`, under a TAB: tabs sit in a row, and their mark is underneath.
+pub fn edge_under<E: Styled>(d: E, t: &Theme, on: bool) -> E {
+    let c: Rgba = if on { t.accent() } else { gpui::transparent_black().into() };
+    d.border_b(px(EDGE)).border_color(c)
+}
+
 /// A button that cannot be pressed, and says so by its ink.
 ///
 /// Returned WITHOUT an id, so there is nothing to attach a handler to: a
@@ -166,12 +292,12 @@ pub fn btn_off(t: &Theme, ms: Metrics, label: impl Into<SharedString>, kind: Btn
         .justify_center()
         .flex_none()
         .h(px(ms.control_h()))
-        .px_2()
+        .px(px(ms.btn_pad()))
         .text_size(ms.small())
         .text_color(t.disabled())
         .child(label.into());
     match kind {
-        Btn::Secondary | Btn::Danger => d.border_1().border_color(t.divider()),
+        Btn::Secondary | Btn::Danger => d.border_1().border_color(t.border_subtle()),
         _ => d,
     }
 }
@@ -198,10 +324,36 @@ pub fn chip(
         .px_2()
         .cursor_pointer()
         .text_size(ms.small())
-        .when(on, |d| d.bg(t.accent()).text_color(t.inverted()))
-        .when(!on, |d| d.border_1().border_color(t.divider()).text_color(t.muted()))
+        // The ink is chosen FOR the fill (`Theme::on`), as a primary
+        // button's is: `inverted` on the accent was unreadable on a theme
+        // whose accent is light.
+        .when(on, |d| d.bg(t.accent()).text_color(t.on(t.accent())))
+        .when(!on, |d| d.border_1().border_color(t.border_subtle()).text_color(t.muted()))
         .hover(|d| if on { d } else { d.bg(t.hover_mark()).text_color(t.fg()) })
         .child(label.into())
+}
+
+/// The environment a connection is tagged with — `DEV`, `STAGE`, `PROD` — as
+/// a small badge beside its name, or nothing for an untagged one.
+///
+/// PROD is filled with the error colour and every other tag is a hairline
+/// outline: the point of the tag is the one moment somebody is about to run
+/// something on the wrong database, and that is the tag that has to be
+/// impossible to read past.
+pub fn env_badge(t: &Theme, ms: Metrics, env: Option<&str>) -> Option<Div> {
+    let env = env.filter(|e| !e.is_empty())?;
+    let prod = env == "prod";
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .flex_none()
+            .px_1()
+            .text_size(ms.tiny())
+            .when(prod, |d| d.bg(t.error()).text_color(t.on(t.error())))
+            .when(!prod, |d| d.border_1().border_color(t.border_subtle()).text_color(t.muted()))
+            .child(env.to_uppercase()),
+    )
 }
 
 /// A chip that only REPORTS — a capability a driver has or has not. No id, no
@@ -214,8 +366,11 @@ pub fn flag(t: &Theme, ms: Metrics, label: impl Into<SharedString>, on: bool) ->
         .h(px(ms.control_h()))
         .px_2()
         .text_size(ms.small())
-        .when(on, |d| d.bg(t.accent()).text_color(t.inverted()))
-        .when(!on, |d| d.border_1().border_color(t.divider()).text_color(t.disabled()))
+        // The ink is chosen FOR the fill (`Theme::on`), as a primary
+        // button's is: `inverted` on the accent was unreadable on a theme
+        // whose accent is light.
+        .when(on, |d| d.bg(t.accent()).text_color(t.on(t.accent())))
+        .when(!on, |d| d.border_1().border_color(t.border_subtle()).text_color(t.disabled()))
         .child(label.into())
 }
 
@@ -234,62 +389,13 @@ pub fn tick(t: &Theme, ms: Metrics, on: bool) -> Div {
         .border_color(if on { t.accent() } else { t.divider() })
         .when(on, |d| d.bg(t.accent()))
         .text_size(ms.tiny())
-        .text_color(t.inverted())
+        .text_color(t.on(t.accent()))
         .child(if on { "\u{f00c}" } else { "" })
 }
 
 /// A label in the small step.
 pub fn small(ms: Metrics, text: impl Into<SharedString>, colour: Rgba) -> Div {
     div().text_size(ms.small()).text_color(colour).child(text.into())
-}
-
-/// A heading inside a panel or a page. ONE style of heading: the settings panel
-/// had two and nobody could tell them apart.
-pub fn section(t: &Theme, ms: Metrics, text: &str) -> Div {
-    div()
-        .px_2()
-        .py_1()
-        .text_size(ms.tiny())
-        .text_color(t.title())
-        .child(SharedString::from(text.to_uppercase()))
-}
-
-/// One line of text in a box of DEFINITE width.
-///
-/// The width is not decoration. GPUI truncates only against a definite width,
-/// so `w_full` plus `text_ellipsis` cuts the text and never draws the `…`.
-pub fn line(ms: Metrics, text: impl Into<SharedString>, size: gpui::Pixels, colour: Rgba, w: f32) -> Div {
-    let _ = ms;
-    div()
-        .w(px(w))
-        .flex_none()
-        .truncate()
-        .text_size(size)
-        .text_color(colour)
-        .child(text.into())
-}
-
-/// A glyph in the icon font, in a box the size of an inline icon, so text after
-/// it lines up whether there is a glyph or not.
-pub fn icon_inline(
-    ms: Metrics,
-    family: impl Into<SharedString>,
-    glyph: impl Into<SharedString>,
-    colour: Rgba,
-) -> Div {
-    let box_w = ms.marker_w();
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_none()
-        .w(px(box_w))
-        .h(px(box_w))
-        .line_height(px(box_w))
-        .font_family(family.into())
-        .text_size(ms.small())
-        .text_color(colour)
-        .child(glyph.into())
 }
 
 #[cfg(test)]

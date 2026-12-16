@@ -15,21 +15,40 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// One table in the diagram.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Table {
+    /// What the box is called on screen and what a click opens.
     pub name: String,
+    /// What the box IS, for the layout and the lines: `schema.name` where
+    /// there is a schema. By name alone, `public.users` and `audit.users`
+    /// were one box drawn twice in one place, with each other's lines.
+    pub id: String,
     pub schema: Option<String>,
     /// Its columns, in the order the engine gave them, with a mark for the key
     /// and for a reference.
     pub columns: Vec<Col>,
-    /// Where its box is, in diagram coordinates. Moved by dragging.
-    pub at: (f32, f32),
+    /// Where its box was DRAGGED to, in diagram coordinates; `None` while it
+    /// sits where the layout puts it. An option rather than `(0, 0)` meaning
+    /// "not moved": a box dragged into the top-left corner was then the same
+    /// as one never moved, and jumped back to the layout.
+    pub at: Option<(f32, f32)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Col {
     pub name: String,
     pub primary: bool,
-    /// The table this column points at, when it does.
+    /// The table this column points at, when it does — by its `Table::id`.
     pub points_at: Option<String>,
+}
+
+/// A table's identity in the diagram: `schema.name`, or the name alone.
+///
+/// A reference that does not say its schema is taken to be in the schema of
+/// the table it is written in, which is what an unqualified name means there.
+pub fn qualified(name: &str, schema: Option<&str>) -> String {
+    match schema.filter(|s| !s.is_empty()) {
+        Some(sc) => format!("{sc}.{name}"),
+        None => name.to_string(),
+    }
 }
 
 /// One reference, by table name.
@@ -47,7 +66,7 @@ pub struct Edge {
 /// was not loaded would be a line to nowhere, and a line to nowhere reads as a
 /// bug in the layout rather than as a table that is missing.
 pub fn edges(tables: &[Table]) -> Vec<Edge> {
-    let present: BTreeSet<&str> = tables.iter().map(|t| t.name.as_str()).collect();
+    let present: BTreeSet<&str> = tables.iter().map(|t| t.id.as_str()).collect();
     let mut out = Vec::new();
     for t in tables {
         for c in &t.columns {
@@ -56,7 +75,7 @@ pub fn edges(tables: &[Table]) -> Vec<Edge> {
                 continue;
             }
             out.push(Edge {
-                from: t.name.clone(),
+                from: t.id.clone(),
                 from_col: c.name.clone(),
                 to: target.to_string(),
                 to_col: String::new(),
@@ -87,8 +106,8 @@ pub fn layers(tables: &[Table], edges: &[Edge]) -> BTreeMap<String, usize> {
     let mut depends_on: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut depended_by: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for t in tables {
-        depends_on.entry(t.name.as_str()).or_default();
-        depended_by.entry(t.name.as_str()).or_default();
+        depends_on.entry(t.id.as_str()).or_default();
+        depended_by.entry(t.id.as_str()).or_default();
     }
     for e in edges {
         // A self-reference is not a dependency on another layer: a tree table
@@ -129,16 +148,16 @@ pub fn layers(tables: &[Table], edges: &[Edge]) -> BTreeMap<String, usize> {
     // depends on that DID get placed, which keeps the arrows mostly
     // left-to-right without pretending the cycle is not there.
     for t in tables {
-        if layer.contains_key(&t.name) {
+        if layer.contains_key(&t.id) {
             continue;
         }
         let at = depends_on
-            .get(t.name.as_str())
+            .get(t.id.as_str())
             .map(|deps| {
                 deps.iter().filter_map(|d| layer.get(*d)).map(|l| l + 1).max().unwrap_or(0)
             })
             .unwrap_or(0);
-        layer.insert(t.name.clone(), at);
+        layer.insert(t.id.clone(), at);
     }
     layer
 }
@@ -155,26 +174,53 @@ pub const GAP_Y: f32 = 24.0;
 /// `height_of` is given rather than computed because the height depends on how
 /// many columns are being SHOWN, which is a drawing decision — a box listing
 /// forty columns is a box as tall as the window.
+/// Without a limit — one column per layer. What the tests reason about.
+#[cfg(test)]
 pub fn place(
     tables: &[Table],
     layer: &BTreeMap<String, usize>,
     height_of: impl Fn(&Table) -> f32,
 ) -> BTreeMap<String, (f32, f32)> {
+    place_in(tables, layer, height_of, f32::INFINITY)
+}
+
+/// `place`, with columns no taller than `max_h`.
+///
+/// A layer that is taller than the window CONTINUES in the next column rather
+/// than running off the bottom. A schema with no references at all — every
+/// document store, and plenty of SQL ones — is a single layer, and it came out
+/// as one column of forty boxes down the left edge of an empty screen.
+pub fn place_in(
+    tables: &[Table],
+    layer: &BTreeMap<String, usize>,
+    height_of: impl Fn(&Table) -> f32,
+    max_h: f32,
+) -> BTreeMap<String, (f32, f32)> {
     // Grouped by layer, in a stable order: the same schema must lay out the
     // same way twice, or the picture jumps about every time it is reopened.
     let mut by_layer: BTreeMap<usize, Vec<&Table>> = BTreeMap::new();
     for t in tables {
-        by_layer.entry(layer.get(&t.name).copied().unwrap_or(0)).or_default().push(t);
+        by_layer.entry(layer.get(&t.id).copied().unwrap_or(0)).or_default().push(t);
     }
     let mut out = BTreeMap::new();
-    for (l, mut group) in by_layer {
-        group.sort_by(|a, b| a.name.cmp(&b.name));
-        let x = l as f32 * (BOX_W + GAP_X);
+    // Where the next layer starts: after the last column the one before it
+    // needed, which is no longer simply `layer × step`.
+    let mut x = 0.0f32;
+    for (_, mut group) in by_layer {
+        group.sort_by(|a, b| a.id.cmp(&b.id));
         let mut y = 0.0f32;
         for t in group {
-            out.insert(t.name.clone(), (x, y));
-            y += height_of(t) + GAP_Y;
+            let h = height_of(t);
+            // Into the next column of the SAME layer, closer than the gap
+            // between layers: no line has to run between them.
+            if y > 0.0 && y + h > max_h {
+                x += BOX_W + GAP_Y;
+                y = 0.0;
+            }
+            out.insert(t.id.clone(), (x, y));
+            y += h + GAP_Y;
         }
+        x += BOX_W + GAP_X;
     }
     out
 }
@@ -227,9 +273,29 @@ pub const ZOOMS: &[f32] = &[0.5, 0.75, 1.0, 1.5];
 mod tests {
     use super::*;
 
+    /// Two tables of one name in two schemas are two boxes, and a reference
+    /// that names no schema stays inside its own.
+    #[test]
+    fn one_name_in_two_schemas_is_two_tables() {
+        let mut a = t("users", &[]);
+        a.id = qualified("users", Some("public"));
+        let mut b = t("users", &[("owner", "public.users")]);
+        b.id = qualified("users", Some("audit"));
+        assert_ne!(a.id, b.id);
+        let tabs = [a, b];
+        let e = edges(&tabs);
+        assert_eq!(e.len(), 1);
+        assert_eq!((e[0].from.as_str(), e[0].to.as_str()), ("audit.users", "public.users"));
+        let l = layers(&tabs, &e);
+        assert_eq!(place(&tabs, &l, |_| 10.0).len(), 2, "two places, not one");
+
+        assert_eq!(qualified("t", None), "t");
+    }
+
     fn t(name: &str, points: &[(&str, &str)]) -> Table {
         Table {
             name: name.into(),
+            id: name.into(),
             schema: None,
             columns: std::iter::once(Col {
                 name: "id".into(),
@@ -242,7 +308,7 @@ mod tests {
                 points_at: Some((*target).to_string()),
             }))
             .collect(),
-            at: (0.0, 0.0),
+            at: None,
         }
     }
 
@@ -374,4 +440,23 @@ mod tests {
         // back to it.
         assert!(ZOOMS.contains(&1.0));
     }
+
+    /// A schema with no references is ONE layer; taller than the room, it
+    /// goes on in the next column instead of off the bottom of the screen.
+    #[test]
+    fn a_tall_layer_continues_in_the_next_column() {
+        let tables: Vec<Table> = (0..5)
+            .map(|i| Table { id: format!("t{i}"), name: format!("t{i}"), schema: None, columns: Vec::new(), at: None })
+            .collect();
+        let l = layers(&tables, &[]);
+        let p = place_in(&tables, &l, |_| 100.0, 250.0);
+        // Two boxes fit in 250 (100 + 24 + 100); the third starts a column.
+        let xs: BTreeSet<i64> = p.values().map(|v| v.0 as i64).collect();
+        assert_eq!(xs.len(), 3, "{p:?}");
+        assert!(p.values().all(|v| v.1 + 100.0 <= 250.0), "{p:?}");
+        // Without a limit it is still one column.
+        let one = place(&tables, &l, |_| 100.0);
+        assert!(one.values().all(|v| v.0 == 0.0));
+    }
+
 }

@@ -71,6 +71,22 @@ pub struct Doc {
     goal: Option<usize>,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
+    /// The run of edits the next one may JOIN: what kind it was and where the
+    /// cursor was left. Typing a word is one undo step, not one per letter —
+    /// a Ctrl-Z that takes back a single character of a forty-character name
+    /// is a Ctrl-Z nobody uses.
+    group: Option<(Group, Pos)>,
+}
+
+/// What kind of edit a run of them is, for undo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    /// Letters typed one after another.
+    Type,
+    /// Backspace or Delete pressed one after another.
+    Erase,
+    /// An input method composing: every update of one composition is one step.
+    Compose,
 }
 
 impl Default for Doc {
@@ -82,6 +98,7 @@ impl Default for Doc {
             goal: None,
             undo: Vec::new(),
             redo: Vec::new(),
+            group: None,
         }
     }
 }
@@ -115,6 +132,7 @@ impl Doc {
         self.goal = None;
         self.undo.clear();
         self.redo.clear();
+        self.group = None;
     }
 
     pub fn lines(&self) -> &[String] {
@@ -129,8 +147,10 @@ impl Doc {
         self.cursor
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.lines.len() == 1 && self.lines[0].is_empty()
+    /// Where a position is in `text()`, in bytes.
+    pub fn offset_of(&self, p: Pos) -> usize {
+        let p = self.clamp(p);
+        self.lines[..p.line].iter().map(|l| l.len() + 1).sum::<usize>() + p.byte
     }
 
     /// The end of the text.
@@ -205,10 +225,6 @@ impl Doc {
         self.anchor = Some(Pos::default());
         self.cursor = self.end();
         self.goal = None;
-    }
-
-    pub fn clear_selection(&mut self) {
-        self.anchor = None;
     }
 
     /// Start or extend a selection, then move. The caller says whether the
@@ -367,14 +383,133 @@ impl Doc {
         // A new edit makes the redo stack meaningless: it described a future
         // that no longer follows from here.
         self.redo.clear();
+        self.group = None;
+    }
+
+    /// Start an edit of a kind that may join the run before it. `true` when
+    /// a snapshot was taken — which the caller needs, to take it back off
+    /// when the edit turns out to change nothing.
+    ///
+    /// It joins only when it is the SAME kind and starts where the last one
+    /// left the cursor, with nothing selected: a click elsewhere, an arrow
+    /// key or a selection all end the run, because each is the start of a
+    /// different thought.
+    fn begin(&mut self, kind: Group) -> bool {
+        let joins = match self.group {
+            Some((Group::Compose, _)) => kind == Group::Compose,
+            Some((k, at)) => k == kind && at == self.cursor && self.anchor.is_none(),
+            None => false,
+        };
+        if joins {
+            self.redo.clear();
+            false
+        } else {
+            self.snapshot();
+            true
+        }
+    }
+
+    fn end_group(&mut self, kind: Group) {
+        self.group = Some((kind, self.cursor));
+    }
+
+    /// TYPED text: a run of letters is one undo step, and a space or a line
+    /// break starts the next one — so Ctrl-Z takes back a word at a time,
+    /// the way every editor does.
+    pub fn type_text(&mut self, text: &str) {
+        let single = {
+            let mut c = text.chars();
+            matches!((c.next(), c.next()), (Some(ch), None) if !ch.is_whitespace())
+        };
+        if !single {
+            self.insert(text);
+            // A space or a line break OPENS a group the next word joins:
+            // undoing "select name" goes " name", then "select".
+            if !text.is_empty() && !text.contains('\n') && text.chars().all(char::is_whitespace) {
+                self.end_group(Group::Type);
+            }
+            return;
+        }
+        self.begin(Group::Type);
+        self.insert_inner(text);
+        self.end_group(Group::Type);
+    }
+
+    /// One update of an input method's composition.
+    pub fn compose(&mut self, text: &str) {
+        self.begin(Group::Compose);
+        self.insert_inner(text);
+        self.end_group(Group::Compose);
+    }
+
+    /// Put the cursor at a CHARACTER boundary, without snapping to a
+    /// grapheme — for an input method, whose offsets fall inside a cluster
+    /// when it composes a combining mark.
+    pub fn place_char(&mut self, p: Pos, extend: bool) {
+        let line = p.line.min(self.lines.len() - 1);
+        let s = &self.lines[line];
+        let mut b = p.byte.min(s.len());
+        while !s.is_char_boundary(b) {
+            b -= 1;
+        }
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.cursor);
+            }
+        } else {
+            self.anchor = None;
+        }
+        self.cursor = Pos::new(line, b);
+        self.goal = None;
+    }
+
+    /// A composition was committed or abandoned: the next one starts its own
+    /// undo step.
+    pub fn end_composition(&mut self) {
+        if matches!(self.group, Some((Group::Compose, _))) {
+            self.group = None;
+        }
+    }
+
+    /// Ctrl-Backspace: the word before the cursor, or the selection.
+    pub fn delete_word_back(&mut self) {
+        if self.selection().is_none() {
+            self.move_word_left(true);
+        }
+        self.delete_selection();
+        self.anchor = None;
+    }
+
+    /// Ctrl-Delete: the word after the cursor, or the selection.
+    pub fn delete_word_forward(&mut self) {
+        if self.selection().is_none() {
+            self.move_word_right(true);
+        }
+        self.delete_selection();
+        self.anchor = None;
     }
 
     /// Put text in, replacing the selection if there is one.
     pub fn insert(&mut self, text: &str) {
         self.snapshot();
+        self.insert_inner(text);
+    }
+
+    fn insert_inner(&mut self, text: &str) {
         self.delete_selection_inner();
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        let p = self.clamp(self.cursor);
+        // A CHARACTER boundary is enough to insert at, and all an input method
+        // composing a combining mark gives: snapping to the grapheme here put
+        // the mark before the letter it belongs to.
+        let p = {
+            let line = self.cursor.line.min(self.lines.len() - 1);
+            let s = &self.lines[line];
+            let mut b = self.cursor.byte.min(s.len());
+            while !s.is_char_boundary(b) {
+                b -= 1;
+            }
+            Pos::new(line, b)
+        };
         let rest = self.lines[p.line].split_off(p.byte);
         let mut parts = text.split('\n');
         let first = parts.next().unwrap_or("");
@@ -449,7 +584,7 @@ impl Doc {
             self.delete_selection();
             return;
         }
-        self.snapshot();
+        let took = self.begin(Group::Erase);
         if self.cursor.byte > 0 {
             let s = &self.lines[self.cursor.line];
             let from = s
@@ -468,10 +603,16 @@ impl Doc {
             self.lines[self.cursor.line].push_str(&gone);
         } else {
             // Nothing to delete: take the snapshot back off, or Ctrl-Z would
-            // undo a keystroke that changed nothing.
-            self.undo.pop();
+            // undo a keystroke that changed nothing — but only one this press
+            // TOOK: a joined press took none, and popping would lose the
+            // run's own.
+            if took {
+                self.undo.pop();
+            }
+            return;
         }
         self.goal = None;
+        self.end_group(Group::Erase);
     }
 
     pub fn delete(&mut self) {
@@ -479,7 +620,7 @@ impl Doc {
             self.delete_selection();
             return;
         }
-        self.snapshot();
+        let took = self.begin(Group::Erase);
         let len = self.lines[self.cursor.line].len();
         if self.cursor.byte < len {
             let s = &self.lines[self.cursor.line];
@@ -492,9 +633,13 @@ impl Doc {
             let next = self.lines.remove(self.cursor.line + 1);
             self.lines[self.cursor.line].push_str(&next);
         } else {
-            self.undo.pop();
+            if took {
+                self.undo.pop();
+            }
+            return;
         }
         self.goal = None;
+        self.end_group(Group::Erase);
     }
 
     pub fn delete_selection(&mut self) {
@@ -541,17 +686,17 @@ impl Doc {
         let (from, to) = self.selection().unwrap_or((self.cursor, self.cursor));
         let last = to.line.min(self.lines.len() - 1);
         let commenting = !self.lines[from.line].trim_start().starts_with(prefix);
-        for n in from.line..=last {
+        for line in &mut self.lines[from.line..=last] {
             if commenting {
-                let indent = self.lines[n].len() - self.lines[n].trim_start().len();
-                self.lines[n].insert_str(indent, &format!("{prefix} "));
+                let indent = line.len() - line.trim_start().len();
+                line.insert_str(indent, &format!("{prefix} "));
             } else {
-                let s = self.lines[n].clone();
+                let s = line.clone();
                 let indent = s.len() - s.trim_start().len();
                 let rest = &s[indent..];
                 if let Some(stripped) = rest.strip_prefix(prefix) {
                     let stripped = stripped.strip_prefix(' ').unwrap_or(stripped);
-                    self.lines[n] = format!("{}{}", &s[..indent], stripped);
+                    *line = format!("{}{}", &s[..indent], stripped);
                 }
             }
         }
@@ -561,6 +706,100 @@ impl Doc {
         }
     }
 
+    // ── find and replace ────────────────────────────────────────────────────
+
+    /// How many times `what` is in the text, case ignored.
+    pub fn count(&self, what: &str) -> usize {
+        if what.is_empty() {
+            return 0;
+        }
+        let text = self.text();
+        let mut n = 0;
+        let mut at = 0;
+        while let Some((s, e)) = find_ci(&text, what, at) {
+            n += 1;
+            at = e.max(s + 1);
+        }
+        n
+    }
+
+    /// Select the next `what` after the cursor (or the selection), wrapping
+    /// round to the top. `false` when there is none at all.
+    pub fn find_next(&mut self, what: &str) -> bool {
+        if what.is_empty() {
+            return false;
+        }
+        let text = self.text();
+        let from = match self.selection() {
+            Some((_, b)) => self.offset_of(b),
+            None => self.offset_of(self.cursor),
+        };
+        let Some((s, e)) = find_ci(&text, what, from).or_else(|| find_ci(&text, what, 0)) else {
+            return false;
+        };
+        self.anchor = Some(self.pos_of(s));
+        self.cursor = self.pos_of(e);
+        self.goal = None;
+        self.group = None;
+        true
+    }
+
+    /// Replace the match that is SELECTED, then find the next. A selection
+    /// that is not a match is not replaced: what the person sees selected
+    /// may be something else entirely, and replacing it would be a surprise.
+    pub fn replace_next(&mut self, what: &str, with: &str) -> bool {
+        let selected_matches = self
+            .selected_text()
+            .is_some_and(|t| find_ci(&t, what, 0) == Some((0, t.len())));
+        if selected_matches {
+            self.insert(with);
+        }
+        self.find_next(what)
+    }
+
+    /// Replace every `what`, as ONE undo step. How many were replaced.
+    pub fn replace_all(&mut self, what: &str, with: &str) -> usize {
+        if what.is_empty() {
+            return 0;
+        }
+        let text = self.text();
+        let mut out = String::with_capacity(text.len());
+        let (mut at, mut n) = (0usize, 0usize);
+        while let Some((s, e)) = find_ci(&text, what, at) {
+            out.push_str(&text[at..s]);
+            out.push_str(with);
+            at = e;
+            n += 1;
+        }
+        if n == 0 {
+            return 0;
+        }
+        out.push_str(&text[at..]);
+        let keep = self.offset_of(self.cursor).min(out.len());
+        self.snapshot();
+        self.lines = out.split('\n').map(str::to_string).collect();
+        let mut p = keep;
+        while !out.is_char_boundary(p) {
+            p -= 1;
+        }
+        self.cursor = self.pos_of(p);
+        self.anchor = None;
+        self.goal = None;
+        n
+    }
+
+    /// The position of a byte offset in `text()`.
+    pub fn pos_of(&self, offset: usize) -> Pos {
+        let mut left = offset;
+        for (i, l) in self.lines.iter().enumerate() {
+            if left <= l.len() {
+                return Pos::new(i, left);
+            }
+            left -= l.len() + 1;
+        }
+        self.end()
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(prev) = self.undo.pop() else { return false };
         self.redo.push(Snapshot { lines: self.lines.clone(), cursor: self.cursor });
@@ -568,6 +807,7 @@ impl Doc {
         self.cursor = self.clamp(prev.cursor);
         self.anchor = None;
         self.goal = None;
+        self.group = None;
         true
     }
 
@@ -578,6 +818,7 @@ impl Doc {
         self.cursor = self.clamp(next.cursor);
         self.anchor = None;
         self.goal = None;
+        self.group = None;
         true
     }
 
@@ -683,6 +924,50 @@ pub const KEYWORDS: &[&str] = &[
     "unique", "update", "using", "vacuum", "values", "view", "when", "where", "window", "with",
 ];
 
+/// The runs of every line, lexed as ONE text.
+///
+/// Lexed line by line, a `/* … */` or a string that spans lines was coloured
+/// as a comment on its first line and as code on the rest — and a keyword
+/// inside a multi-line string came out as a keyword. The whole text is lexed
+/// once and the runs are cut at the line breaks, so each line's runs still
+/// cover that line exactly.
+/// The runs of one line.
+pub type LineRuns = Vec<(usize, SqlRole)>;
+
+pub fn sql_line_runs(lines: &[String], hash: bool) -> Vec<LineRuns> {
+    let text = lines.join("\n");
+    let mut out: Vec<LineRuns> = vec![Vec::new(); lines.len()];
+    let mut line = 0usize;
+    let mut left = lines.first().map_or(0, String::len);
+    let push = |out: &mut Vec<LineRuns>, line: usize, len: usize, role: SqlRole| {
+        if len == 0 {
+            return;
+        }
+        if let Some(l) = out.get_mut(line) {
+            match l.last_mut() {
+                Some((n, r)) if *r == role => *n += len,
+                _ => l.push((len, role)),
+            }
+        }
+    };
+    for (mut len, role) in sql_runs_in(&text, hash) {
+        while len > 0 {
+            if left == 0 {
+                // The line break itself: it belongs to no line.
+                len -= 1;
+                line += 1;
+                left = lines.get(line).map_or(0, String::len);
+                continue;
+            }
+            let take = len.min(left);
+            push(&mut out, line, take, role);
+            len -= take;
+            left -= take;
+        }
+    }
+    out
+}
+
 /// Split statement text into coloured runs.
 ///
 /// Byte lengths that COVER THE TEXT, exactly as `workspace::json_runs` does and
@@ -690,7 +975,16 @@ pub const KEYWORDS: &[&str] = &[
 /// in the text system, not a wrong colour. The tests push rubbish through it —
 /// an unterminated string, a half-written comment, Cyrillic — because a
 /// half-typed statement is the normal state of an editor.
+#[cfg(test)]
 pub fn sql_runs(text: &str) -> Vec<(usize, SqlRole)> {
+    sql_runs_in(text, true)
+}
+
+/// `sql_runs` for ONE dialect: `hash` is whether `#` starts a comment, which
+/// it does in MySQL and ClickHouse and does not elsewhere — in PostgreSQL it
+/// is an operator, and colouring the rest of the line as a comment hid the
+/// statement behind it.
+pub fn sql_runs_in(text: &str, hash: bool) -> Vec<(usize, SqlRole)> {
     let b = text.as_bytes();
     let mut out: Vec<(usize, SqlRole)> = Vec::new();
     let mut i = 0usize;
@@ -712,7 +1006,7 @@ pub fn sql_runs(text: &str) -> Vec<(usize, SqlRole)> {
                 i = (i + 2).min(b.len());
                 SqlRole::Comment
             }
-            b'#' => {
+            b'#' if hash => {
                 while i < b.len() && b[i] != b'\n' {
                     i += 1;
                 }
@@ -796,11 +1090,46 @@ pub fn sql_runs(text: &str) -> Vec<(usize, SqlRole)> {
 }
 
 /// Where each word on a line begins.
+/// The first `needle` in `hay` at or after byte `from`, case ignored — by
+/// CHARACTER, so `ПРИ` finds `при`, and the span is in the haystack's own
+/// bytes (lower-casing the whole text first would shift them).
+fn find_ci(hay: &str, needle: &str, from: usize) -> Option<(usize, usize)> {
+    if needle.is_empty() || from > hay.len() {
+        return None;
+    }
+    // Compared by each character's WHOLE lower case: 'İ' lowers to two
+    // characters, and keeping only the first made it match every 'i'.
+    let same = |a: char, b: char| a == b || a.to_lowercase().eq(b.to_lowercase());
+    let first = needle.chars().next()?;
+    for (i, c) in hay[from..].char_indices() {
+        if !same(c, first) {
+            continue;
+        }
+        let start = from + i;
+        let mut hc = hay[start..].char_indices();
+        let mut ok = true;
+        let mut end = start;
+        for nc in needle.chars() {
+            match hc.next() {
+                Some((j, h)) if same(h, nc) => end = start + j + h.len_utf8(),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            return Some((start, end));
+        }
+    }
+    None
+}
+
 fn word_starts(s: &str) -> Vec<usize> {
     let mut out = Vec::new();
     let mut was_word = false;
     for (i, g) in s.grapheme_indices(true) {
-        let is_word = g.chars().next().map_or(false, |c| c.is_alphanumeric() || c == '_');
+        let is_word = g.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_');
         if is_word && !was_word {
             out.push(i);
         }
@@ -812,6 +1141,23 @@ fn word_starts(s: &str) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A comment or a string that spans lines is one thing, and each line's
+    /// runs still cover that line exactly.
+    #[test]
+    fn a_comment_across_lines_is_one_comment() {
+        use super::SqlRole::*;
+        let lines: Vec<String> =
+            ["select /* one", "two select */ 1", "", "'a", "b' # x"].iter().map(|s| s.to_string()).collect();
+        let runs = sql_line_runs(&lines, false);
+        for (l, r) in lines.iter().zip(&runs) {
+            assert_eq!(r.iter().map(|(n, _)| *n).sum::<usize>(), l.len(), "covers {l:?}");
+        }
+        assert_eq!(runs[1][0], (13, Comment), "the second line starts inside the comment");
+        assert_eq!(runs[4][0].1, Str, "the string carries over");
+        assert!(runs[4].iter().all(|(_, r)| *r != Comment), "# is no comment here");
+        assert!(sql_line_runs(&lines, true)[4].iter().any(|(_, r)| *r == Comment));
+    }
 
     /// The runs cover the text exactly, and name the words apart.
     #[test]
@@ -1130,6 +1476,126 @@ mod tests {
         d.duplicate_line();
         assert_eq!(d.text(), "one\none\ntwo");
         assert_eq!(d.cursor().line, 1);
+    }
+
+    /// Typed letters undo a word at a time; a move, a space or a different
+    /// kind of edit starts the next step.
+    #[test]
+    fn typing_undoes_a_word_at_a_time() {
+        let mut d = Doc::new("");
+        for c in "select".chars() {
+            d.type_text(&c.to_string());
+        }
+        d.type_text(" ");
+        for c in "name".chars() {
+            d.type_text(&c.to_string());
+        }
+        assert_eq!(d.text(), "select name");
+        assert!(d.undo());
+        assert_eq!(d.text(), "select");
+        assert!(d.undo());
+        assert_eq!(d.text(), "");
+
+        // Backspaces in a row are one step, and a move between breaks them.
+        let mut d = Doc::new("abcdef");
+        d.move_end(false);
+        d.backspace();
+        d.backspace();
+        d.move_left(false);
+        d.backspace();
+        assert_eq!(d.text(), "abd");
+        assert!(d.undo());
+        assert_eq!(d.text(), "abcd");
+        assert!(d.undo());
+        assert_eq!(d.text(), "abcdef");
+
+        // A backspace that joins a run and then hits the start pops nothing
+        // it did not push.
+        let mut d = Doc::new("ab");
+        d.move_end(false);
+        d.backspace();
+        d.backspace();
+        d.backspace();
+        assert!(d.undo());
+        assert_eq!(d.text(), "ab");
+
+        // One composition is one step, however many updates it had.
+        let mut d = Doc::new("x");
+        d.move_end(false);
+        d.compose("п");
+        d.place(Pos::new(0, 1), false);
+        d.place(Pos::new(0, 3), true);
+        d.compose("пр");
+        assert_eq!(d.text(), "xпр");
+        assert!(d.undo());
+        assert_eq!(d.text(), "x");
+    }
+
+    #[test]
+    fn find_and_replace_ignore_case_and_wrap() {
+        let mut d = Doc::new("Select a\nfrom T where a = 'ПРИ'\nselect b");
+        assert_eq!(d.count("select"), 2);
+        assert_eq!(d.count("при"), 1, "by character, not by ASCII");
+        d.place(Pos::new(0, 0), false);
+        assert!(d.find_next("select"));
+        assert_eq!(d.selected_text().as_deref(), Some("Select"));
+        assert!(d.find_next("select"));
+        assert_eq!(d.cursor(), Pos::new(2, 6));
+        assert!(d.find_next("select"), "wraps to the top");
+        assert_eq!(d.cursor(), Pos::new(0, 6));
+        assert!(d.replace_next("select", "SELECT"));
+        assert!(d.text().starts_with("SELECT a"));
+        assert!(!d.find_next("nothing"));
+        let n = d.replace_all("a", "x");
+        assert_eq!(n, 2);
+        assert!(d.undo(), "one step");
+        assert_eq!(d.count("a"), 2);
+        assert_eq!(find_ci("aПРИb", "при", 0), Some((1, 7)));
+    }
+
+    /// Two compositions are two undo steps, and composing a combining mark
+    /// after a letter keeps the letter.
+    #[test]
+    fn compositions_are_separate_and_keep_the_letter() {
+        let mut d = Doc::new("xy");
+        d.place_char(Pos::new(0, 1), false);
+        d.compose("A");
+        d.end_composition();
+        d.place_char(Pos::new(0, 3), false);
+        d.compose("B");
+        d.end_composition();
+        assert_eq!(d.text(), "xAyB");
+        assert!(d.undo());
+        assert_eq!(d.text(), "xAy");
+
+        let mut d = Doc::new("e");
+        d.place_char(Pos::new(0, 1), false);
+        d.compose("\u{301}");
+        // The next update replaces exactly the mark, from where it landed.
+        let end = d.cursor().byte;
+        d.place_char(Pos::new(0, end - 2), false);
+        d.place_char(Pos::new(0, end), true);
+        d.compose("\u{300}");
+        assert_eq!(d.text(), "e\u{300}");
+        assert_eq!(find_ci("xİy", "i", 0), None, "İ is not i");
+    }
+
+    #[test]
+    fn ctrl_backspace_takes_a_word() {
+        let mut d = Doc::new("select user_name");
+        d.move_end(false);
+        d.delete_word_back();
+        assert_eq!(d.text(), "select ");
+        d.delete_word_back();
+        assert_eq!(d.text(), "");
+        let mut d = Doc::new("a\nb");
+        d.place(Pos::new(1, 0), false);
+        d.delete_word_back();
+        assert_eq!(d.text(), "ab", "at a line start it joins the lines");
+        let mut d = Doc::new("one two");
+        d.place(Pos::new(0, 0), false);
+        d.delete_word_forward();
+        assert_eq!(d.text(), "two");
     }
 
     #[test]

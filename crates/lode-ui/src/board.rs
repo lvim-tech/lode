@@ -50,6 +50,11 @@ pub struct Board {
     /// headings, and the two tiles are then showing the same data and must not
     /// share one slot of state.
     pub panes: HashMap<usize, Pane>,
+    /// Which run of the board is current. Each run bumps it, and the answer
+    /// to a tile's `query.execute` carries the run it was asked by: one from
+    /// an older run — a refresh that overtook it, a tile removed and the
+    /// board renumbered — is stopped rather than drawn over the newer one.
+    pub gen: u64,
     /// How often to run the board again, if at all.
     ///
     /// Only while its tab is in FRONT. A board left open in a background tab
@@ -111,14 +116,14 @@ pub fn cell_w(canvas_w: f32, columns: u32, gap: f32) -> f32 {
     ((canvas_w - gap * (columns - 1.0)) / columns).max(1.0)
 }
 
-/// Where a tile's rectangle lands on the canvas, in pixels.
-pub fn tile_px(t: &Tile, cw: f32, rh: f32, gap: f32) -> (f32, f32, f32, f32) {
-    (
-        t.x as f32 * (cw + gap),
-        t.y as f32 * (rh + gap),
-        t.w as f32 * cw + (t.w.saturating_sub(1)) as f32 * gap,
-        t.h as f32 * rh + (t.h.saturating_sub(1)) as f32 * gap,
-    )
+/// How many grid rows the tiles reach down to.
+///
+/// The tiles are placed ABSOLUTELY, and an absolute child gives its parent no
+/// height — so the canvas was as tall as its padding, and a tile below the
+/// fold was out of reach of a scroller that thought there was nothing to
+/// scroll. The canvas is given this many rows of height instead.
+pub fn rows_used(tiles: &[Tile]) -> u32 {
+    tiles.iter().map(|t| t.y + t.h).max().unwrap_or(0)
 }
 
 /// Where a MOVE would put the tile: cells, snapped and clamped to the grid.
@@ -187,6 +192,7 @@ impl Board {
             drag: None,
             dirty: false,
             selected: None,
+            gen: 0,
         }
     }
 
@@ -231,6 +237,19 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The canvas is as tall as its lowest tile, so the tiles under the fold
+    /// can be scrolled to.
+    #[test]
+    fn the_canvas_reaches_the_lowest_tile() {
+        let mut b = Board::new("d".into(), Dashboard::default(), None, 12);
+        assert_eq!(rows_used(&b.dash.tiles), 0);
+        b.push(TileKind::Text, "", "a", 4, 2);
+        b.push(TileKind::Text, "", "b", 12, 3);
+        let bottom = b.dash.tiles.iter().map(|t| t.y + t.h).max().unwrap();
+        assert_eq!(rows_used(&b.dash.tiles), bottom);
+        assert!(bottom >= 3);
+    }
 
     fn t(x: u32, y: u32, w: u32, h: u32) -> Tile {
         Tile {
@@ -336,7 +355,7 @@ mod tests {
         assert!((total - w).abs() < 0.01, "{total} != {w}");
         // A full-width tile is the whole canvas.
         let full = t(0, 0, 12, 1);
-        let (_, _, tw, _) = tile_px(&full, cw, 60.0, 8.0);
+        let tw = full.w as f32 * cw + (full.w - 1) as f32 * 8.0;
         assert!((tw - w).abs() < 0.01, "{tw} != {w}");
     }
 

@@ -140,25 +140,117 @@ pub fn axis_ticks(lo: f64, hi: f64, want: usize) -> Vec<f64> {
 /// An axis is read at a glance, so 1200000 is `1.2M` and 0.5 is `0.5`. The
 /// exact value is in the grid; this is the ruler.
 pub fn tick_label(v: f64) -> String {
+    label_with(v, 1)
+}
+
+/// The labels of a whole axis, with as many decimals as it takes for no two
+/// of them to READ the same.
+///
+/// One decimal turned 1000, 1050, 1100 into `1k, 1.1k, 1.1k` — a ruler with
+/// two marks of one name — so the decimals grow, up to four, until every
+/// label is its own.
+pub fn tick_labels(ticks: &[f64]) -> Vec<String> {
+    let mut out = Vec::new();
+    for dec in 1..=4 {
+        out = ticks.iter().map(|v| label_with(*v, dec)).collect();
+        let mut seen = out.clone();
+        seen.sort();
+        seen.dedup();
+        if seen.len() == out.len() {
+            break;
+        }
+    }
+    out
+}
+
+fn label_with(v: f64, dec: usize) -> String {
     // Minus zero is zero. Without this it prints as "-0", which is nobody's
     // idea of a tick, and it is what `0.0 - 0.0` and a negated zero both are.
     let v = if v == 0.0 { 0.0 } else { v };
+    const STEPS: [(f64, &str); 4] = [(1.0, ""), (1e3, "k"), (1e6, "M"), (1e9, "G")];
     let a = v.abs();
-    let (n, suffix) = if a >= 1e9 {
-        (v / 1e9, "G")
-    } else if a >= 1e6 {
-        (v / 1e6, "M")
-    } else if a >= 1e3 {
-        (v / 1e3, "k")
-    } else {
-        (v, "")
-    };
-    // At most one decimal, and no `.0`: `1.2M`, `25`, `0.5`.
-    let mut s = format!("{:.1}", n);
-    if s.ends_with(".0") {
-        s.truncate(s.len() - 2);
+    let mut at = STEPS.iter().rposition(|(div, _)| a >= *div).unwrap_or(0);
+    loop {
+        let (div, suffix) = STEPS[at];
+        let mut s = format!("{:.*}", dec, v / div);
+        // ROUNDED UP INTO THE NEXT STEP: 999 950 at one decimal is
+        // `1000.0k`, which is `1M` written the long way.
+        if at + 1 < STEPS.len() && s.trim_start_matches('-').parse::<f64>().is_ok_and(|n| n >= 1000.0) {
+            at += 1;
+            continue;
+        }
+        // No trailing zeros, and no bare point: `1.2M`, `25`, `0.5`.
+        if s.contains('.') {
+            s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+        }
+        if s == "-0" {
+            s = "0".into();
+        }
+        return format!("{s}{suffix}");
     }
-    format!("{s}{suffix}")
+}
+
+/// The range an axis is drawn over.
+///
+/// FROM ZERO only where the length of the mark is the reading — an area, a
+/// bar — because there a baseline elsewhere overstates every difference. A
+/// LINE or a scatter is read by its position and its slope, and pinning those
+/// to zero drew 1000…1010 as a flat line along the top of an empty chart.
+pub fn axis_range(values: &[Option<f64>], from_zero: bool) -> (f64, f64) {
+    let seen = values.iter().flatten().copied().filter(|v| v.is_finite());
+    let (mut lo, mut hi) = seen.fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| (l.min(v), h.max(v)));
+    if !lo.is_finite() {
+        return (0.0, 1.0);
+    }
+    if from_zero {
+        lo = lo.min(0.0);
+        hi = hi.max(0.0);
+    }
+    if (hi - lo).abs() < f64::EPSILON {
+        // One value: a band around it, so it is drawn in the middle.
+        let pad = if lo == 0.0 { 1.0 } else { lo.abs() * 0.1 };
+        return (lo - pad, hi + pad);
+    }
+    (lo, hi)
+}
+
+/// Where a bar starts and how long it is, as fractions of the track.
+///
+/// From ZERO, not from the left edge. Measured from the edge, a negative value
+/// was a short bar pointing the same way as every positive one — minus five
+/// drawn as a small plus — and the one thing a bar has to say is which side of
+/// nothing it is on.
+pub fn bar_span(v: f64, lo: f64, hi: f64) -> (f32, f32) {
+    let span = if (hi - lo).abs() < f64::EPSILON { 1.0 } else { hi - lo };
+    let at = |x: f64| ((x - lo) / span).clamp(0.0, 1.0);
+    let (zero, end) = (at(0.0), at(v));
+    (zero.min(end) as f32, (end - zero).abs() as f32)
+}
+
+/// A measurement as text: exact where it is a whole number, and without the
+/// tail a double drags along — `0.1 + 0.2` is `0.3` on a bar, not
+/// `0.30000000000000004`.
+pub fn value_label(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        return format!("{}", v as i64);
+    }
+    let s = format!("{:.12}", v);
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    s.to_string()
+}
+
+/// Which of the series colours slice `i` of `n` gets.
+///
+/// Round the palette, except where that would put the LAST slice beside the
+/// first in the same colour — a pie is a circle, so they touch, and two
+/// touching slices in one colour are one slice.
+pub fn slice_colour(i: usize, n: usize, palette: usize) -> usize {
+    let p = palette.max(1);
+    if p > 2 && n > 1 && i == n - 1 && i.is_multiple_of(p) {
+        // Neither the first (0) nor the one before it (p - 1).
+        return 1;
+    }
+    i % p
 }
 
 /// The slices of a pie, as `(start, sweep)` in TURNS — one turn is the whole
@@ -209,6 +301,50 @@ pub fn nearest(x: f32, count: usize, width: f32) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No two ticks of one axis read the same, and a value that rounds into
+    /// the next step is written in it.
+    #[test]
+    fn tick_labels_are_all_different() {
+        let l = tick_labels(&[1000.0, 1050.0, 1100.0]);
+        assert_eq!(l, vec!["1k", "1.05k", "1.1k"]);
+        assert_eq!(tick_label(999_950.0), "1M");
+        assert_eq!(tick_label(-1500.0), "-1.5k");
+        assert_eq!(tick_labels(&[0.0, 20.0, 40.0]), vec!["0", "20", "40"]);
+    }
+
+    /// A line is drawn over its own range; an area from zero.
+    #[test]
+    fn only_a_length_is_measured_from_zero() {
+        let v = [Some(1000.0), Some(1010.0), None];
+        assert_eq!(axis_range(&v, false), (1000.0, 1010.0));
+        assert_eq!(axis_range(&v, true), (0.0, 1010.0));
+        let (lo, hi) = axis_range(&[Some(7.0)], false);
+        assert!(lo < 7.0 && hi > 7.0, "one value sits in the middle");
+        assert_eq!(axis_range(&[], false), (0.0, 1.0));
+    }
+
+    /// A negative bar goes LEFT from zero; a positive one right.
+    #[test]
+    fn a_bar_is_measured_from_zero() {
+        assert_eq!(bar_span(5.0, -5.0, 5.0), (0.5, 0.5));
+        assert_eq!(bar_span(-5.0, -5.0, 5.0), (0.0, 0.5));
+        assert_eq!(bar_span(10.0, 0.0, 10.0), (0.0, 1.0));
+        assert_eq!(value_label(0.1 + 0.2), "0.3");
+        assert_eq!(value_label(42.0), "42");
+        assert_eq!(value_label(-1.25), "-1.25");
+    }
+
+    /// The last slice never takes the first slice's colour.
+    #[test]
+    fn touching_slices_differ_in_colour() {
+        for n in 2..40 {
+            let c: Vec<usize> = (0..n).map(|i| slice_colour(i, n, 6)).collect();
+            for i in 0..n {
+                assert_ne!(c[i], c[(i + 1) % n], "{n} slices: {c:?}");
+            }
+        }
+    }
 
     /// Ticks land on ROUND numbers, which is the whole point of them.
     #[test]

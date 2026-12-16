@@ -40,7 +40,7 @@ use crate::theme::{self, Theme};
 use crate::widgets::{btn, chip, Btn};
 use crate::workspace::{
     bar_label, bar_label_of, clamped_scroll, column_editable, copy_as_insert, copy_as_select, fuzzy_score, row_key,
-    value_range, ChartShape, Cond,
+    value_range, ChartShape,
     PendingWrite, Toast,
     fmt_duration, needs_confirm_from_error, pick_target, preview, respawn_delay, type_badge, Live,
     ResultView, RunState, SubTab, Tab, Task,
@@ -106,6 +106,16 @@ gpui::actions!(
         /// key context: `up` in the console is not `up` in the grid.
         ConsolePrev,
         ConsoleNext,
+        /// The connections tree, in its own key context: a row down and up,
+        /// into a row (unfold) and out of it (fold, or go to its parent),
+        /// open it, edit it, remove it.
+        TreeDown,
+        TreeUp,
+        TreeIn,
+        TreeOut,
+        TreeOpen,
+        TreeEdit,
+        TreeRemove,
         /// The cell cursor sideways, and what to do with the cell it is on.
         NextCol,
         PrevCol,
@@ -149,6 +159,26 @@ macro_rules! keymap {
         pub const KEYMAP: &[(&str, &str, &str, &str)] =
             &[ $( ($group, $label, $name, $key) ),* ];
 
+        /// A KEYMAP label in the window's language: the catalogue's
+        /// `km.<Action>` for the action `lode::<Action>`. The English in the
+        /// table is the key's DEFAULT words and what a test compares against.
+        pub fn keymap_label(lang: crate::i18n::Lang, name: &str) -> String {
+            match KEYMAP_WORDS.iter().find(|(n, _)| *n == name) {
+                Some((_, key)) => lang.tr(key).to_string(),
+                None => KEYMAP.iter().find(|k| k.2 == name).map(|k| k.1.to_string()).unwrap_or_default(),
+            }
+        }
+
+        /// A KEYMAP group heading in the window's language.
+        pub fn keymap_group(lang: crate::i18n::Lang, group: &str) -> String {
+            match group {
+                "THE RESULT" => lang.tr("km.group.result").to_string(),
+                "TABS" => lang.tr("km.group.tabs").to_string(),
+                "THE WINDOW" => lang.tr("km.group.window").to_string(),
+                other => other.to_string(),
+            }
+        }
+
         /// Bind them, letting an override replace a default.
         fn bind_changeable(
             cx: &mut gpui::App,
@@ -187,6 +217,42 @@ pub fn valid_keystroke(s: &str) -> bool {
 // Not in a field, and not in the EDITOR: `j`, `k`, `r` and `g` are letters
 // somebody types into a statement, and a grid binding that reaches the editor
 // makes it impossible to write one.
+/// Each changeable key's catalogue entry, by action. Spelled out rather than
+/// built from the action's name, so the catalogue test sees every key used.
+const KEYMAP_WORDS: &[(&str, &str)] = &[
+    ("lode::NextRow", "km.NextRow"),
+    ("lode::PrevRow", "km.PrevRow"),
+    ("lode::FirstRow", "km.FirstRow"),
+    ("lode::LastRow", "km.LastRow"),
+    ("lode::PageDown", "km.PageDown"),
+    ("lode::PageUp", "km.PageUp"),
+    ("lode::ScrollLeft", "km.ScrollLeft"),
+    ("lode::ScrollRight", "km.ScrollRight"),
+    ("lode::ToggleDetail", "km.ToggleDetail"),
+    ("lode::RunActive", "km.RunActive"),
+    ("lode::Refresh", "km.Refresh"),
+    ("lode::PrevCol", "km.PrevCol"),
+    ("lode::NextCol", "km.NextCol"),
+    ("lode::CopyCell", "km.CopyCell"),
+    ("lode::CopyRowTsv", "km.CopyRowTsv"),
+    ("lode::CopyPageTsv", "km.CopyPageTsv"),
+    ("lode::NextPage", "km.NextPage"),
+    ("lode::PrevPage", "km.PrevPage"),
+    ("lode::ToggleExport", "km.ToggleExport"),
+    ("lode::PrevTab", "km.PrevTab"),
+    ("lode::NextTab", "km.NextTab"),
+    ("lode::NewTab", "km.NewTab"),
+    ("lode::CloseTab", "km.CloseTab"),
+    ("lode::LastTab", "km.LastTab"),
+    ("lode::TogglePalette", "km.TogglePalette"),
+    ("lode::Escape", "km.Escape"),
+    ("lode::OpenSettings", "km.OpenSettings"),
+    ("lode::TogglePanel", "km.TogglePanel"),
+    ("lode::NewConnection", "km.NewConnection"),
+    ("lode::ShowAudit", "km.ShowAudit"),
+    ("lode::ShowTasks", "km.ShowTasks"),
+];
+
 const OUTSIDE: Option<&str> = Some("Workspace && !TextInput && !Editor");
 // These hold a modifier, so they are safe INSIDE a field as well — and have to
 // be: ctrl-w while the cursor is in a statement still means close the tab.
@@ -234,11 +300,40 @@ keymap! {
 /// positions — nine rows in a table of changeable keys would be nine rows
 /// nobody reads to learn one thing.
 pub fn bind_workspace_keys(cx: &mut gpui::App) {
-    use gpui::KeyBinding;
     // What somebody has changed, read from the session. The same file the
     // window reads a moment later; this is cheap and happens once.
     let over = session::load().keys.unwrap_or_default();
-    bind_changeable(cx, &over);
+    bind_all_keys(cx, &over);
+}
+
+/// Every key the application has, from nothing.
+///
+/// From NOTHING because gpui's `bind_keys` only ever adds. A remap bound the
+/// new key on top of the old one, so the old key kept working — the change
+/// looked as if it had not taken — and every change added thirty-one more
+/// bindings to a keymap that is searched on every keystroke. The whole map is
+/// cleared and rebuilt instead: the fields', the window's and the editor's,
+/// in the order they were first bound in.
+pub fn bind_all_keys(cx: &mut gpui::App, over: &std::collections::BTreeMap<String, String>) {
+    cx.clear_key_bindings();
+    crate::input::bind_keys(cx);
+    bind_changeable(cx, over);
+    bind_fixed(cx);
+    crate::editor_el::bind_editor_keys(cx);
+}
+
+/// The keys that cannot be changed, as keystrokes — what a remap must not take.
+///
+/// `ctrl-1` … `ctrl-9` are the tab positions and the arrows are the aliases of
+/// `j` and `k`; a changeable key moved onto one of them would be a key that
+/// does whichever gpui resolves first.
+pub const FIXED_KEYS: &[&str] = &[
+    "down", "up", "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7", "ctrl-8",
+    "ctrl-9",
+];
+
+fn bind_fixed(cx: &mut gpui::App) {
+    use gpui::KeyBinding;
     cx.bind_keys([
         // ALIASES. The arrows do what the letters do, always: a window where
         // the arrow keys do nothing is a window half the people cannot drive,
@@ -252,6 +347,18 @@ pub fn bind_workspace_keys(cx: &mut gpui::App) {
         KeyBinding::new("ctrl-y", PaletteAccept, Some("Palette")),
         // And inside the console only.
         KeyBinding::new("up", ConsolePrev, Some("Console")),
+        // The tree, when it has the focus (a click on a row gives it).
+        KeyBinding::new("down", TreeDown, Some("Tree")),
+        KeyBinding::new("j", TreeDown, Some("Tree")),
+        KeyBinding::new("up", TreeUp, Some("Tree")),
+        KeyBinding::new("k", TreeUp, Some("Tree")),
+        KeyBinding::new("right", TreeIn, Some("Tree")),
+        KeyBinding::new("l", TreeIn, Some("Tree")),
+        KeyBinding::new("left", TreeOut, Some("Tree")),
+        KeyBinding::new("h", TreeOut, Some("Tree")),
+        KeyBinding::new("enter", TreeOpen, Some("Tree")),
+        KeyBinding::new("f2", TreeEdit, Some("Tree")),
+        KeyBinding::new("delete", TreeRemove, Some("Tree")),
         KeyBinding::new("down", ConsoleNext, Some("Console")),
         KeyBinding::new("ctrl-1", GoTab1, ANYWHERE),
         KeyBinding::new("ctrl-2", GoTab2, ANYWHERE),
@@ -553,7 +660,8 @@ pub fn report_panels(cx: &gpui::App) {
         ("panel_row_h", ms.panel_row_h()),
     ]
     .into_iter()
-    .filter(|(_, v)| !(*v > 0.0))
+    // NaN counts as wrong, which a plain `<= 0.0` would let through.
+    .filter(|(_, v)| v.is_nan() || *v <= 0.0)
     .map(|(n, _)| n)
     .collect();
     if bad.is_empty() {
@@ -698,7 +806,7 @@ impl ProfileRow {
     /// came out as `socks-host:22`, a sentence that is simply false. What a
     /// proxy has is a kind (`socks5`, `http`) and a host and port, so that is
     /// what it says.
-    pub fn summary_of(&self, kind: &str) -> String {
+    pub fn summary_of(&self, kind: &str, lang: crate::i18n::Lang) -> String {
         if kind != "proxy" {
             return self.summary();
         }
@@ -716,7 +824,7 @@ impl ProfileRow {
             // No port rather than an invented one: a profile saved without one
             // is a profile that is not finished, and saying `:1080` would hide
             // that behind a plausible number.
-            None => format!("{how} · {host} (no port)"),
+            None => lang.fill("profile.no_port", &[("how", &how), ("host", &host)]),
         }
     }
 }
@@ -774,6 +882,9 @@ struct Exporting {
     at: usize,
     writer: crate::export::Streaming,
     total: Option<usize>,
+    /// The engine answered "not ready" to the last page: ask again on the next
+    /// pump. Returning and waiting for nothing left the export stuck for good.
+    resume: bool,
 }
 
 /// A page of the bottom drawer.
@@ -962,6 +1073,29 @@ impl Rail {
     }
 }
 
+/// One row of the connections tree as the KEYBOARD sees it: in the order it is
+/// drawn, with the row it hangs from. Built from the same state the drawing
+/// reads, so the cursor walks exactly the rows on screen.
+#[derive(Debug, Clone)]
+struct TreeRow {
+    key: String,
+    parent: Option<String>,
+    what: TreeWhat,
+}
+
+#[derive(Debug, Clone)]
+enum TreeWhat {
+    Conn(String),
+    /// A fold inside a connection: dashboards, charts, queries.
+    Fold,
+    NewBoard(String),
+    Board(String, String),
+    Chart(String, String),
+    Query(String, String),
+    Diagram(String),
+    Node { conn: String, node: Node, branch: bool, object: bool },
+}
+
 /// A run of several statements out of one editor.
 ///
 /// Kept whole rather than as a queue of asks, because the run has to be able to
@@ -996,10 +1130,16 @@ struct DdlForm {
     /// One per ask; meaningful only where the ask is a flag.
     flags: Vec<bool>,
     /// A REPEATING GROUP's rows, by the index of the ask that declared it:
-    /// for each row, one flag per flag the row asks for. How many rows there
-    /// are is the length of this; what is typed in them lives in `inputs`,
-    /// under `ddl-{ask}-{row}-{field}`, like every other box here.
-    rows: std::collections::BTreeMap<usize, Vec<Vec<bool>>>,
+    /// for each row, its id and one flag per flag the row asks for. How many
+    /// rows there are is the length of this; what is typed in them lives in
+    /// `inputs`, under `ddl-{ask}-{row id}-{field}`, like every other box here.
+    ///
+    /// By ID, not by position. Keyed by position, removing the first of three
+    /// columns moved the names and types up a row while the ticks stayed —
+    /// a statement nobody had typed, written out as if they had.
+    rows: std::collections::BTreeMap<usize, Vec<(u64, Vec<bool>)>>,
+    /// The last row id handed out; never reused.
+    next_row: u64,
 }
 
 /// What an outstanding request was for.
@@ -1008,7 +1148,10 @@ enum Pending {
     /// clipboard rather than into a tab.
     DdlCopy,
     /// One page of an export walking the whole result.
-    ExportPage,
+    /// Which export asked (its task) and from which row: a reply that
+    /// arrives after the export was stopped — or for an earlier page — is
+    /// not this export's next page.
+    ExportPage { task: u64, from: usize },
     /// What the settings window's Access and MCP pages report.
     AccessList,
     Approvals,
@@ -1024,6 +1167,8 @@ enum Pending {
     ScriptNames,
     /// How many statements the box holds, asked before running it.
     Split { tab: u64 },
+    /// A split asked for to find the ONE statement the caret is in.
+    SplitAt { tab: u64, text: String, at: usize },
     /// One table's columns, for the diagram that is being drawn.
     DiagramColumns { tab: u64, table: String, schema: Option<String> },
     /// One of the driver's live views.
@@ -1041,8 +1186,19 @@ enum Pending {
     Disconnect { name: String },
     Structure { name: String },
     Execute { tab: u64, task: u64 },
-    Page { tab: u64 },
+    /// `call_id` is the call the page was asked OF: a page that arrives after
+    /// its tab was run again belongs to a result that is no longer shown.
+    Page { tab: u64, call_id: u64 },
     Ignore(&'static str),
+    /// A saved query, chart or board removed from the menu: the answer is
+    /// the list it came from, handled as `then`, and only THEN is it said to
+    /// be gone. The toast used to go up before the engine had answered, so a
+    /// removal that failed was reported as done.
+    SavedRemoved { name: String, then: Box<Pending> },
+    /// A run filed in the history. Answered by re-reading the list when the
+    /// History panel is the one on screen — after the record, not beside it,
+    /// so the list cannot be read before the run is in it.
+    HistoryRecorded,
     /// A console line, waiting to hear whether it destroys something.
     Classify { conn: String, statement: String },
     /// One `conn.test` stage asked from the connection window.
@@ -1070,7 +1226,9 @@ enum Pending {
     /// The AWS profile names the engine found in `~/.aws/config`.
     AwsProfiles,
     /// A profile was stored; the list is asked for again.
-    ProfileSaved { kind: &'static str },
+    /// `window`: saved FROM the profile window, which then closes. A tunnel
+    /// saved from the connection window is not that window's to close.
+    ProfileSaved { kind: &'static str, rename_from: Option<String>, window: bool },
     /// Which connections point at one profile, asked before touching it.
     ProfileUsers { name: String },
     /// A tree node's fields and indexes, asked when it was expanded.
@@ -1110,8 +1268,8 @@ enum Pending {
     /// One tile's statement, launched. `tile` is the index into the board's
     /// tiles — a board is drawn from that list in that order, and the index is
     /// what connects a running call back to the square it belongs to.
-    BoardRun { tab: u64, tile: usize },
-    BoardPage { tab: u64, tile: usize },
+    BoardRun { tab: u64, tile: usize, gen: u64 },
+    BoardPage { tab: u64, tile: usize, call_id: u64 },
     BoardSaved { tab: u64 },
     /// The columns of a tab's object — where the identifying key comes from.
     Columns { tab: u64 },
@@ -1120,7 +1278,6 @@ enum Pending {
     /// A write the engine has been asked to DESCRIBE, not to do.
     RowPlan {
         tab: u64,
-        row: usize,
         key: Vec<(String, Value)>,
         set: Vec<(String, Value)>,
         delete: bool,
@@ -1144,6 +1301,20 @@ pub struct Workspace {
     key_over: std::collections::BTreeMap<String, String>,
     /// Folders folded away, by key. Remembered, like the panel itself.
     shut_groups: std::collections::BTreeSet<String>,
+    /// Open connections whose part of the tree is FOLDED. Open by default: a
+    /// connection somebody has just opened is one they want to look into.
+    shut_conns: HashSet<String>,
+    /// Which part of the activity tab is in front: history, audit or tasks.
+    activity_sub: Rail,
+    /// The history row chosen in the activity tab, read whole under the table.
+    hist_pick: Option<i64>,
+    /// The task chosen in the activity tab.
+    task_pick: Option<u64>,
+    /// The row of the connections tree the keyboard is on, by its key.
+    tree_cursor: Option<String>,
+    /// What the tree's keys are heard through: it has a focus of its own, so
+    /// `up` in the tree is not `up` in the grid.
+    tree_focus: FocusHandle,
     /// Something asked for the keyboard back, from a place that had no
     /// `Window` to give it. Acted on by `pump`, which has one.
     focus_back: bool,
@@ -1186,6 +1357,11 @@ pub struct Workspace {
     doc_focus: bool,
     /// The whole-document editor, when that is the way being used.
     doc_editor: Option<(u64, Entity<crate::editor_el::Editor>)>,
+    /// A NEW DOCUMENT being written, as JSON, for the tab it belongs to.
+    /// Where the object has no fixed columns — a document store, or an
+    /// empty collection that has no fields to make boxes from — the new
+    /// record is the whole document, nested fields and all.
+    insert_doc: Option<(u64, Entity<crate::editor_el::Editor>)>,
     /// Set when a cell card has just opened and the keyboard has not been
     /// handed to it yet.
     ///
@@ -1224,6 +1400,11 @@ pub struct Workspace {
     /// number beside the task count, and opening Tasks clears it.
     log_unread: usize,
     respawn_attempts: u32,
+    /// When the current engine came up. A restart only counts as a RECOVERY
+    /// once the engine has stayed up a while: one that answers `hello` and
+    /// dies a second later, every time, used to reset the count on each
+    /// hello and be restarted for ever.
+    engine_since: Option<std::time::Instant>,
     respawn_at: Option<std::time::Instant>,
     store_ok: bool,
     /// Where the engine's own database is, as it answered — shown on the
@@ -1349,6 +1530,11 @@ pub struct Workspace {
     /// only needs it to decide WHICH CELL the pointer is over, and the layout
     /// it is derived from is the one this file also writes.
     canvas_w: f32,
+    /// The window's height, for the same reason `canvas_w` is kept.
+    view_h: f32,
+    /// The diagram canvas's scroll, so it can have a bar like every other
+    /// view that scrolls. One handle: one diagram is in front at a time.
+    diag_scroll: gpui::ScrollHandle,
     /// call_id → task id, so a finished call closes its task.
     call_tasks: HashMap<u64, u64>,
 
@@ -1371,6 +1557,12 @@ pub struct Workspace {
     /// only be reopened once its connection has a schema again, which is several
     /// round trips after start.
     restore: Session,
+    /// The tab that was IN FRONT last time, by what it is rather than by its
+    /// place in the list. Taken when that tab is reopened, so it is put in
+    /// front once — not again on every reconnect, which is what applying
+    /// `restore.active` as an index did, to whichever tab had that index by
+    /// then.
+    restore_front: Option<SessionTab>,
 
     /// The sidebar's filter box.
     filter: Entity<TextInput>,
@@ -1467,9 +1659,21 @@ pub struct Workspace {
     /// there.
     tree_scroll: gpui::ScrollHandle,
     json_scroll: gpui::ScrollHandle,
+    /// The objects and arrays INSIDE documents that have been OPENED, as
+    /// `tab/row.path`; every other one is shown shut. One set for the tree
+    /// and the JSON alike: that a value is open is a fact about the value,
+    /// not about the view.
+    ///
+    /// Shut until asked, because an open document showed every level of
+    /// itself at once — one record with a nested rating ran to a screen and
+    /// a half — and the top level is what a record is read by.
+    doc_open: HashSet<String>,
     /// Whether a vertical bar is being dragged. One flag, because one bar is
     /// under the pointer at a time.
-    vbar_drag: std::cell::Cell<bool>,
+    /// Which vertical bar is being dragged, by its id; None when none is.
+    /// By id, because several views draw a bar at once and the pointer is
+    /// followed by the window: a plain flag scrolled every one of them.
+    vbar_drag: std::cell::Cell<Option<&'static str>>,
     /// Whether the horizontal bar is being dragged right now.
     ///
     /// A drawn bar that cannot be grabbed is decoration, and decoration that
@@ -1534,6 +1738,16 @@ pub struct Workspace {
     export_open: bool,
     export_format: Format,
     export_path: Entity<TextInput>,
+    /// A file that already exists, named once: the SECOND press of the same
+    /// export onto it replaces it. An export used to write over whatever was
+    /// there without a word.
+    export_overwrite: Option<std::path::PathBuf>,
+    /// A saved item a person has been asked about once: the second
+    /// "remove" of the SAME one removes it.
+    remove_armed: Option<(String, String, crate::menu::SavedKind)>,
+    /// The connections whose structure the engine has ANSWERED, so an empty
+    /// tree can say "empty" instead of "loading…".
+    structure_seen: HashSet<String>,
     /// The connection window, while one is open. A WINDOW, not a layer: the
     /// window manager owns it like any other.
     form_window: Option<WindowHandle<ConnectionForm>>,
@@ -1639,6 +1853,7 @@ impl Workspace {
             doc_whole: false,
             doc_focus: false,
             doc_editor: None,
+            insert_doc: None,
             cell_focus: false,
             cell_editor: None,
             wallet: crate::settings::Wallet::default(),
@@ -1649,6 +1864,12 @@ impl Workspace {
                 .unwrap_or_default()
                 .into_iter()
                 .collect(),
+            shut_conns: HashSet::new(),
+            activity_sub: Rail::History,
+            hist_pick: None,
+            task_pick: None,
+            tree_cursor: None,
+            tree_focus: cx.focus_handle(),
             focus_back: false,
             menu: None,
             mru: Vec::new(),
@@ -1660,6 +1881,7 @@ impl Workspace {
             session_written: None,
             log_unread: 0,
             respawn_attempts: 0,
+            engine_since: Some(std::time::Instant::now()),
             respawn_at: None,
             store_ok: false,
             store_path: String::new(),
@@ -1703,14 +1925,17 @@ impl Workspace {
             pending_tile_text: None,
             dragging: None,
             canvas_w: 900.0,
+            view_h: 800.0,
+            diag_scroll: gpui::ScrollHandle::new(),
             call_tasks: HashMap::new(),
             tasks: Vec::new(),
             next_task: 1,
             drawer: None,
             rail: Rail::Connections,
-            status: "starting the engine…".into(),
+            status: lang.tr("status.starting").into(),
             log: std::collections::VecDeque::new(),
             restore: restore.clone(),
+            restore_front: restore.tabs.get(restore.active).cloned(),
             filter,
             inputs: HashMap::new(),
             editors: HashMap::new(),
@@ -1761,7 +1986,8 @@ impl Workspace {
             tab_overflow: std::cell::Cell::new(0.0),
             tree_scroll: gpui::ScrollHandle::new(),
             json_scroll: gpui::ScrollHandle::new(),
-            vbar_drag: std::cell::Cell::new(false),
+            doc_open: HashSet::new(),
+            vbar_drag: std::cell::Cell::new(None),
             hbar_drag: std::cell::Cell::new(false),
             lang,
             json_indent: restore.json_indent.unwrap_or(4).clamp(2, 4),
@@ -1779,6 +2005,9 @@ impl Workspace {
             export_open: false,
             export_format: Format::Csv,
             export_path,
+            export_overwrite: None,
+            remove_armed: None,
+            structure_seen: HashSet::new(),
             form_window: None,
             confirm: None,
         };
@@ -1788,10 +2017,8 @@ impl Workspace {
         w.relabel_inputs(cx);
 
         w.rail = match w.restore.rail.as_str() {
-            "history" => Rail::History,
-            "audit" => Rail::Audit,
-            "instance" => Rail::Instance,
-            "tasks" => Rail::Tasks,
+            // The information is a tab now; a session left on it comes back
+            // on the connections.
             "scripts" => Rail::Scripts,
             // "settings" is no longer a panel — the gear opens a window. A
             // session saved while it WAS a panel would otherwise restore to a
@@ -1807,13 +2034,7 @@ impl Workspace {
         match Engine::spawn(None) {
             Ok(engine) => match engine.hello(BLOCKING) {
                 Ok(hello) => {
-                    w.status = format!(
-                        "{} {} — protocol {}, {} drivers",
-                        hello.engine.as_deref().unwrap_or("engine"),
-                        hello.version.as_deref().unwrap_or("?"),
-                        hello.proto,
-                        hello.drivers.len()
-                    );
+                    w.status = hello_line(w.lang, &hello);
                     w.hello = Some(hello);
                     w.engine = Some(engine);
                     w.ask(Pending::StoreStatus, "store.status", json!({}));
@@ -1862,7 +2083,7 @@ impl Workspace {
             Ok(id) => {
                 self.pending.insert(id, what);
             }
-            Err(e) => self.fatal = Some(format!("lost the engine: {e}")),
+            Err(e) => self.fatal = Some(self.lang.fill("fatal.lost_engine", &[("e", &e)])),
         }
     }
 
@@ -1879,16 +2100,14 @@ impl Workspace {
         const RESPAWN_HELLO: Duration = Duration::from_secs(3);
         match Engine::spawn(None).and_then(|e| e.hello(RESPAWN_HELLO).map(|h| (e, h))) {
             Ok((engine, hello)) => {
-                self.status = format!(
-                    "{} {} — protocol {}, {} drivers",
-                    hello.engine.as_deref().unwrap_or("engine"),
-                    hello.version.as_deref().unwrap_or("?"),
-                    hello.proto,
-                    hello.drivers.len()
-                );
+                self.status = hello_line(self.lang, &hello);
                 self.hello = Some(hello);
                 self.engine = Some(engine);
-                self.respawn_attempts = 0;
+                // Counted as a try until it has PROVED itself — see
+                // `engine_since`; the count is reset when it exits after a
+                // stable stretch.
+                self.respawn_attempts += 1;
+                self.engine_since = Some(std::time::Instant::now());
                 self.fatal = None;
                 self.toast(self.tr("engine.back").to_string(), false);
                 // The saved list comes first: reconnecting what was open is
@@ -1902,7 +2121,7 @@ impl Workspace {
                 self.respawn_attempts += 1;
                 match respawn_delay(self.respawn_attempts) {
                     Some(d) => {
-                        self.status = format!("the engine would not start ({e}) — trying again…");
+                        self.status = self.lang.fill("engine.retrying", &[("why", &e)]);
                         self.respawn_at = Some(std::time::Instant::now() + d);
                     }
                     // Out of tries: this is the one case that is fatal, and it
@@ -1984,9 +2203,7 @@ impl Workspace {
         // What the settings window shows, pushed from HERE rather than from
         // whoever changed it — see `poke_settings`.
         self.flush_settings(cx);
-        loop {
-            let Some(engine) = &self.engine else { break };
-            let Some(msg) = engine.try_recv() else { break };
+        while let Some(msg) = self.engine.as_ref().and_then(|e| e.try_recv()) {
             changed = true;
             match msg {
                 Message::Closed => {
@@ -2000,17 +2217,29 @@ impl Workspace {
                         self.conns.iter().map(|c| c.name.clone()).collect();
                     self.engine = None;
                     self.conns.clear();
+                    self.forget_engine_calls();
                     for tab in self.tabs.iter_mut().filter(|t| t.state == RunState::Running) {
                         tab.state = RunState::Failed;
-                        tab.error = Some("the engine exited".into());
+                        tab.error = Some(self.lang.tr("engine.exited").to_string());
                     }
+                    let gone = self.lang.tr("engine.exited").to_string();
                     for task in self.tasks.iter_mut().filter(|t| t.running()) {
-                        task.finish(Duration::from_millis(0), Some("the engine exited".into()));
+                        task.finish(Duration::from_millis(0), Some(gone.clone()));
                     }
                     self.status = self.tr("engine.restarting").to_string();
                     self.toast(self.tr("engine.restarting").to_string(), true);
+                    const STABLE: Duration = Duration::from_secs(30);
+                    if self.engine_since.take().is_some_and(|t| t.elapsed() >= STABLE) {
+                        self.respawn_attempts = 0;
+                    }
                     self.respawn_at =
                         respawn_delay(self.respawn_attempts).map(|d| std::time::Instant::now() + d);
+                    if self.respawn_at.is_none() {
+                        self.fatal = Some(
+                            self.tr("engine.gone")
+                                .replace("{why}", &self.tr("engine.keeps_exiting")),
+                        );
+                    }
                     break;
                 }
                 Message::Notification { method, params } => self.on_notification(&method, params),
@@ -2033,6 +2262,7 @@ impl Workspace {
             self.multi_done(tab, ok, cx);
             changed = true;
         }
+        self.resume_export();
         if changed || self.tasks.iter().any(|t| t.running()) {
             cx.notify();
         }
@@ -2045,26 +2275,39 @@ impl Workspace {
                 // A board tile's call first: a board has as many results at once
                 // as it has charts, and none of them is the tab's one result.
                 if let Some(&(tab, tile)) = self.board_calls.get(&st.call_id) {
-                    let want_page = match st.state.as_str() {
-                        "done" => true,
-                        "failed" | "cancelled" => false,
+                    let state = match st.state.as_str() {
+                        "done" => RunState::Done,
+                        "failed" => RunState::Failed,
+                        "cancelled" => RunState::Cancelled,
                         _ => return,
                     };
-                    if let Some(p) = self.pane_mut(tab, tile) {
-                        p.state = match st.state.as_str() {
-                            "done" => RunState::Done,
-                            "failed" => RunState::Failed,
-                            _ => RunState::Cancelled,
-                        };
-                        p.error = st.error.clone();
-                    }
-                    if want_page {
-                        let call_id = st.call_id;
-                        self.ask(
-                            Pending::BoardPage { tab, tile },
-                            "query.page",
-                            json!({ "call_id": call_id, "from": 0, "n": PAGE }),
-                        );
+                    // Over: the map lets go of it. It only ever grew before,
+                    // one entry per tile per refresh, for the whole session.
+                    self.board_calls.remove(&st.call_id);
+                    let call_id = st.call_id;
+                    // Drawn only on the tile still SHOWING this call. One the
+                    // board has moved past is let go of here.
+                    let pane = self
+                        .pane_mut(tab, tile)
+                        .filter(|p| p.call_id == Some(call_id));
+                    match pane {
+                        Some(p) => {
+                            p.state = state;
+                            p.error = st.error.clone();
+                            if state == RunState::Done {
+                                self.ask(
+                                    Pending::BoardPage { tab, tile, call_id },
+                                    "query.page",
+                                    json!({ "call_id": call_id, "from": 0, "n": PAGE }),
+                                );
+                            } else {
+                                p.call_id = None;
+                                self.ask(Pending::Ignore("release"), "query.release", json!({ "call_id": call_id }));
+                            }
+                        }
+                        None => {
+                            self.ask(Pending::Ignore("release"), "query.release", json!({ "call_id": call_id }));
+                        }
                     }
                     return;
                 }
@@ -2091,7 +2334,7 @@ impl Workspace {
                                 json!({ "call_id": call_id }),
                             );
                             if let Some(e) = st.error.clone() {
-                                self.log_push("warn", format!("sample failed: {e}"));
+                                self.log_push("warn", self.lang.fill("log.sample_failed", &[("e", &e)]));
                             }
                         }
                         // Still running: put it back and wait for the next word.
@@ -2127,22 +2370,37 @@ impl Workspace {
                         }
                     }
                 }
-                let Some(&tab_id) = self.calls.get(&st.call_id) else {
+                // The tab must still be SHOWING this call. One closed — or
+                // run again, which gives it a new call — is not, and the call
+                // is an orphan: before this the state found the entry, then no
+                // tab, and returned before the task was finished or the
+                // buffer let go.
+                let owned = self.calls.get(&st.call_id).copied().filter(|tab| {
+                    self.tabs.iter().any(|t| t.id == *tab && t.call_id == Some(st.call_id))
+                });
+                if owned.is_none() {
+                    self.calls.remove(&st.call_id);
+                }
+                let Some(tab_id) = owned else {
                     if let crate::workspace::Settle::Finished(err) =
-                        crate::workspace::task_settled(&st.state, st.error.as_deref())
+                        crate::workspace::task_settled(&st.state, st.error.as_deref(), self.lang)
                     {
                         if let Some(task_id) = self.call_tasks.remove(&st.call_id) {
                             if let Some(t) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                                 t.finish(Duration::from_millis(st.ms), err);
                             }
                         }
-                        // And let the buffer go: nothing is left to page it.
+                        // And let the buffer go: nothing is left to page it —
+                        // unless an export is still walking it, which lets it
+                        // go itself when it ends (`release_if_orphan`).
                         let call_id = st.call_id;
-                        self.ask(
-                            Pending::Ignore("release"),
-                            "query.release",
-                            json!({ "call_id": call_id }),
-                        );
+                        if self.exporting.as_ref().map(|e| e.call_id) != Some(call_id) {
+                            self.ask(
+                                Pending::Ignore("release"),
+                                "query.release",
+                                json!({ "call_id": call_id }),
+                            );
+                        }
                     }
                     return;
                 };
@@ -2179,7 +2437,7 @@ impl Workspace {
                 };
                 if let Some(&task_id) = self.call_tasks.get(&st.call_id) {
                     if let crate::workspace::Settle::Finished(err) =
-                        crate::workspace::task_settled(&st.state, st.error.as_deref())
+                        crate::workspace::task_settled(&st.state, st.error.as_deref(), self.lang)
                     {
                         self.call_tasks.remove(&st.call_id);
                         if let Some(t) = self.tasks.iter_mut().find(|t| t.id == task_id) {
@@ -2190,7 +2448,7 @@ impl Workspace {
                 if want_page {
                     let call_id = st.call_id;
                     self.ask(
-                        Pending::Page { tab: tab_id },
+                        Pending::Page { tab: tab_id, call_id },
                         "query.page",
                         json!({ "call_id": call_id, "from": 0, "n": PAGE }),
                     );
@@ -2215,10 +2473,16 @@ impl Workspace {
                 // `pump` acts on it: the next statement needs a tab and an
                 // editor, which need the window.
                 if self.multi.as_ref().and_then(|m| m.waiting) == Some(tab_id) {
+                    // A step the engine wants CONFIRMED is not over: its card
+                    // is up, and the answer decides — yes runs it again and
+                    // the run goes on from there, no ends the run.
+                    let asking = self.tabs.iter().any(|t| t.id == tab_id && t.confirm.is_some());
                     if let crate::workspace::Settle::Finished(_) =
-                        crate::workspace::task_settled(&st.state, st.error.as_deref())
+                        crate::workspace::task_settled(&st.state, st.error.as_deref(), self.lang)
                     {
-                        self.multi_advance = Some((tab_id, st.state == "done"));
+                        if !asking {
+                            self.multi_advance = Some((tab_id, st.state == "done"));
+                        }
                     }
                 }
             }
@@ -2271,11 +2535,13 @@ impl Workspace {
                 let ms = params.get("ms").and_then(Value::as_u64).unwrap_or(0);
                 let code = params.get("code").and_then(Value::as_i64);
                 let error = params.get("error").and_then(Value::as_str);
-                let name = params.get("name").and_then(Value::as_str).unwrap_or("a script");
+                let name = params.get("name").and_then(Value::as_str).unwrap_or(self.lang.tr("script.unnamed"));
                 let said = match (error, code) {
-                    (Some(e), _) => format!("{state} after {ms} ms \u{2014} {e}"),
-                    (None, Some(c)) => format!("{state} after {ms} ms (exit {c})"),
-                    (None, None) => format!("{state} after {ms} ms"),
+                    (Some(e), _) => self.lang.fill("script.after_error", &[("state", &state), ("ms", &ms), ("e", &e)]),
+                    (None, Some(c)) => {
+                        self.lang.fill("script.after_exit", &[("state", &state), ("ms", &ms), ("code", &c)])
+                    }
+                    (None, None) => self.lang.fill("script.after", &[("state", &state), ("ms", &ms)]),
                 };
                 match self.script_runs.remove(&run_id) {
                     Some(tab) => {
@@ -2356,7 +2622,7 @@ impl Workspace {
                     charts: Vec::new(),
                     boards: Vec::new(),
                 });
-                self.status = format!("connected: {name}");
+                self.status = self.lang.fill("status.connected", &[("name", &name)]);
                 // Said once, out loud, at the moment it becomes true. The
                 // padlock in the row says it from then on, but a person who
                 // just typed a password deserves to be told before they type
@@ -2384,7 +2650,9 @@ impl Workspace {
             }
             Pending::Disconnect { name } => {
                 self.conns.retain(|c| c.name != name);
-                self.status = format!("disconnected: {name}");
+                self.forget_schema_cache(&name);
+                self.structure_seen.remove(&name);
+                self.status = self.lang.fill("status.disconnected", &[("name", &name)]);
                 self.remember();
             }
             Pending::Structure { name } => {
@@ -2393,27 +2661,46 @@ impl Workspace {
                 if let Some(c) = self.conns.iter_mut().find(|c| c.name == name) {
                     c.nodes = nodes;
                 }
+                self.structure_seen.insert(name.clone());
+                // A new structure is a schema that may have CHANGED, and the
+                // fields, indexes and samples read under the old one go with
+                // it — or the tree and the completion keep a dropped column.
+                self.forget_schema_cache(&name);
                 self.reopen_tabs_for(&name, cx);
             }
             Pending::Execute { tab, task } => {
-                let call_id = v.get("call_id").and_then(Value::as_u64).unwrap_or(0);
-                self.calls.insert(call_id, tab);
+                let Some(call_id) = v.get("call_id").and_then(Value::as_u64) else { return };
                 self.call_tasks.insert(call_id, task);
                 if let Some(t) = self.tasks.iter_mut().find(|t| t.id == task) {
                     t.call_id = Some(call_id);
                 }
-                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
-                    t.call_id = Some(call_id);
-                    t.state = RunState::Running;
+                // STILL WANTED? The tab may have been closed, or run again,
+                // while this answer was on its way. Then nobody is waiting for
+                // this call: it is stopped, and the `query.state` that answers
+                // the cancel finds no tab and lets the buffer go (the orphan
+                // branch), finishing its task on the way.
+                let owner = self
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == tab && t.run_task == Some(task));
+                match owner {
+                    Some(t) => {
+                        t.call_id = Some(call_id);
+                        t.state = RunState::Running;
+                        self.calls.insert(call_id, tab);
+                    }
+                    None => {
+                        self.ask(Pending::Ignore("cancel"), "query.cancel", json!({ "call_id": call_id }));
+                    }
                 }
             }
-            Pending::Page { tab } => {
+            Pending::Page { tab, call_id } => {
                 if !v.get("ready").and_then(Value::as_bool).unwrap_or(false) {
                     return;
                 }
                 let Ok(page) = serde_json::from_value::<lode_proto::Page>(v) else { return };
                 let mut filing = None;
-                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab && t.call_id == Some(call_id)) {
                     t.columns = page.columns;
                     t.rows = page.rows;
                     t.from = page.from;
@@ -2440,6 +2727,15 @@ impl Workspace {
                 }
             }
             Pending::Ignore(_) => {}
+            Pending::HistoryRecorded => {
+                if self.showing(Rail::History) {
+                    self.ask(Pending::History, "store.history.list", json!({ "limit": 200 }));
+                }
+            }
+            Pending::SavedRemoved { name, then } => {
+                self.toast(self.tr("toast.removed").replace("{name}", &name), false);
+                self.on_result(*then, v, cx);
+            }
             Pending::FormTest { stage, form } => {
                 let detail = v.get("detail").and_then(Value::as_str).unwrap_or("ok").to_string();
                 let ms = v.get("ms").and_then(Value::as_u64).unwrap_or(0);
@@ -2449,7 +2745,7 @@ impl Workspace {
             }
             Pending::VaultPut { field, name, form } => {
                 let _ = form.update(cx, |f, cx| f.stored_in_keyring(&field, &name, cx));
-                self.toast(format!("stored as {name}"), false);
+                self.toast(self.lang.fill("toast.stored_as", &[("name", &name)]), false);
             }
             Pending::Metrics { conn } => {
                 self.metrics =
@@ -2533,22 +2829,36 @@ impl Workspace {
                 }
                 self.run_board(tab);
             }
-            Pending::BoardRun { tab, tile } => {
-                let call_id = v.get("call_id").and_then(Value::as_u64).unwrap_or(0);
+            Pending::BoardRun { tab, tile, gen } => {
+                let Some(call_id) = v.get("call_id").and_then(Value::as_u64) else { return };
+                let current = self.board_mut(tab).is_some_and(|b| b.gen == gen);
+                if !current {
+                    // An older run's tile: nobody draws it. Stopped, and the
+                    // state that answers the cancel finds no owner and lets
+                    // the buffer go.
+                    self.ask(Pending::Ignore("cancel"), "query.cancel", json!({ "call_id": call_id }));
+                    return;
+                }
                 self.board_calls.insert(call_id, (tab, tile));
                 if let Some(p) = self.pane_mut(tab, tile) {
                     p.call_id = Some(call_id);
                     p.state = RunState::Running;
                 }
             }
-            Pending::BoardPage { tab, tile } => {
-                if !v.get("ready").and_then(Value::as_bool).unwrap_or(false) {
-                    return;
-                }
-                let Ok(page) = serde_json::from_value::<lode_proto::Page>(v) else { return };
-                if let Some(p) = self.pane_mut(tab, tile) {
-                    p.columns = page.columns;
-                    p.rows = page.rows;
+            Pending::BoardPage { tab, tile, call_id } => {
+                // A tile shows ONE page and never pages, so the engine's
+                // buffer is let go as soon as the page is here. Before this
+                // nothing ever released a tile's call: every refresh left one
+                // more result per tile held in the engine.
+                self.ask(Pending::Ignore("release"), "query.release", json!({ "call_id": call_id }));
+                let ready = v.get("ready").and_then(Value::as_bool).unwrap_or(false);
+                let page = if ready { serde_json::from_value::<lode_proto::Page>(v).ok() } else { None };
+                if let Some(p) = self.pane_mut(tab, tile).filter(|p| p.call_id == Some(call_id)) {
+                    p.call_id = None;
+                    if let Some(page) = page {
+                        p.columns = page.columns;
+                        p.rows = page.rows;
+                    }
                 }
             }
             Pending::BoardSaved { tab } => {
@@ -2599,12 +2909,23 @@ impl Workspace {
                     t.indexes = idx;
                 }
             }
-            Pending::ExportPage => {
-                if !v.get("ready").and_then(Value::as_bool).unwrap_or(false) {
+            Pending::ExportPage { task, from } => {
+                if self.exporting.as_ref().map(|j| (j.task, j.at)) != Some((task, from)) {
                     return;
                 }
-                if let Ok(page) = serde_json::from_value::<lode_proto::Page>(v) {
-                    self.export_page(page, cx);
+                if !v.get("ready").and_then(Value::as_bool).unwrap_or(false) {
+                    if let Some(job) = self.exporting.as_mut() {
+                        job.resume = true;
+                    }
+                    return;
+                }
+                match serde_json::from_value::<lode_proto::Page>(v) {
+                    Ok(page) => self.export_page(page, cx),
+                    Err(e) => {
+                        if let Some(job) = self.exporting.take() {
+                            self.abandon_export(job, &e.to_string());
+                        }
+                    }
                 }
             }
             Pending::AccessList => {
@@ -2621,7 +2942,7 @@ impl Workspace {
                 // the person, not a number they have to notice.
                 if self.approvals.len() > was {
                     self.toast(
-                        format!("{} statement(s) waiting for your answer", self.approvals.len()),
+                        self.lang.fill("toast.approvals_waiting", &[("n", &self.approvals.len())]),
                         true,
                     );
                 }
@@ -2639,7 +2960,7 @@ impl Workspace {
                 self.toast(format!("{profile}: {detail}"), false);
             }
             Pending::AccessImport { profile } => {
-                self.toast(format!("imported {profile}"), false);
+                self.toast(self.lang.fill("toast.imported", &[("name", &profile)]), false);
                 // It became a profile; the lists that show profiles are asked
                 // again rather than left to be refreshed by hand.
                 self.ask_profiles();
@@ -2655,7 +2976,9 @@ impl Workspace {
                     .and_then(|t| t.diagram.as_mut())
                 {
                     d.waiting = d.waiting.saturating_sub(1);
+                    let own = schema.clone();
                     d.tables.push(crate::diagram::Table {
+                        id: crate::diagram::qualified(&table, schema.as_deref()),
                         name: table,
                         schema,
                         columns: cols
@@ -2663,16 +2986,28 @@ impl Workspace {
                             .map(|c| crate::diagram::Col {
                                 name: c.name,
                                 primary: c.primary,
-                                points_at: c.references.map(|r| r.table),
+                                points_at: c.references.map(|r| {
+                                    crate::diagram::qualified(&r.table, r.schema.as_deref().or(own.as_deref()))
+                                }),
                             })
                             .collect(),
-                        at: (0.0, 0.0),
+                        at: None,
                     });
                     // IN NAME ORDER as they arrive, because they arrive in
                     // whatever order the engine answers and a picture that
                     // depends on that is a picture that is different every
                     // time.
                     d.tables.sort_by(|a, b| a.name.cmp(&b.name));
+                }
+            }
+            Pending::SplitAt { tab, text, at } => {
+                let stmts: Vec<String> =
+                    serde_json::from_value(v.get("statements").cloned().unwrap_or(json!([])))
+                        .unwrap_or_default();
+                match crate::workspace::statement_at(&text, &stmts, at) {
+                    Some(i) => self.run_one(tab, stmts[i].clone()),
+                    None if stmts.is_empty() => {}
+                    None => self.toast(self.tr("run.caret_lost").to_string(), true),
                 }
             }
             Pending::Split { tab } => {
@@ -2684,6 +3019,13 @@ impl Workspace {
                     // comment is somebody mid-thought.
                     0 => {}
                     1 => self.run_one(tab, stmts[0].clone()),
+                    // One multi-statement run at a time. Before, a run in
+                    // progress made every OTHER tab skip the split and send
+                    // its whole text as one statement — the opposite of what
+                    // the person was shown elsewhere.
+                    _ if self.multi.is_some() => {
+                        self.toast(self.tr("multi.busy").to_string(), true);
+                    }
                     n => {
                         // ASKED FIRST. Running five statements because
                         // somebody pressed what they thought was "run this
@@ -2704,7 +3046,7 @@ impl Workspace {
                             waiting: None,
                             asked: false,
                         });
-                        self.status = format!("{n} statements");
+                        self.status = self.lang.fill("status.n_statements", &[("n", &n)]);
                     }
                 }
             }
@@ -2723,7 +3065,7 @@ impl Workspace {
                 self.poke_settings(cx);
             }
             Pending::WalletDid { what } => {
-                self.wallet_said = Some(format!("the wallet was {what}"));
+                self.wallet_said = Some(self.tr(crate::workspace::wallet_did_key(what)).to_string());
                 // ASKED AGAIN rather than assumed: the agent decides what it
                 // is, and an unlock that went through is still an unlock that
                 // can have timed out by the time this is drawn.
@@ -2771,7 +3113,7 @@ impl Workspace {
                     let why = v
                         .get("reason")
                         .and_then(Value::as_str)
-                        .unwrap_or("this cannot be undone")
+                        .unwrap_or(self.lang.tr("act.cannot_undo"))
                         .to_string();
                     self.act_confirm = Some((name, key, why));
                 }
@@ -2792,7 +3134,7 @@ impl Workspace {
                 }
             }
             Pending::ScriptSaved { tab, name } => {
-                self.toast(format!("saved {name}"), false);
+                self.toast(self.lang.fill("toast.saved_name", &[("name", &name)]), false);
                 let conn = self
                     .tabs
                     .iter()
@@ -2820,7 +3162,7 @@ impl Workspace {
                 let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
                 let (c, q, h) = (n("connections"), n("queries"), n("history"));
                 self.toast(
-                    format!("imported {c} connection(s), {q} quer(ies), {h} history row(s)"),
+                    self.lang.fill("toast.imported_store", &[("c", &c), ("q", &q), ("h", &h)]),
                     false,
                 );
                 self.ask(Pending::Connections, "store.connections.list", json!({}));
@@ -2845,7 +3187,7 @@ impl Workspace {
                     t.ddl = ddl;
                 }
             }
-            Pending::RowPlan { tab, row, key, set, delete, insert } => {
+            Pending::RowPlan { tab, key, set, delete, insert } => {
                 // The statement held here is the ENGINE's. A client that showed
                 // its own guess and then sent something else would be asking
                 // about one thing and doing another.
@@ -2857,7 +3199,7 @@ impl Workspace {
                 let reason = v.get("reason").and_then(|r| r.as_str()).map(str::to_string);
                 if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
                     t.pending_write =
-                        Some(PendingWrite { statement, reason, key, set, delete, insert, row });
+                        Some(PendingWrite { statement, reason, key, set, delete, insert });
                     // The boxes close once the engine has described the write:
                     // what is on screen from here is the PLAN and the question
                     // about it, not the typing that produced it.
@@ -2871,7 +3213,7 @@ impl Workspace {
             }
             Pending::RowApply { tab } => {
                 let n = v.get("affected").and_then(|a| a.as_u64()).unwrap_or(0);
-                self.toast(format!("{n} row(s) written"), false);
+                self.toast(self.lang.fill("toast.rows_written", &[("n", &n)]), false);
                 let mut written = Vec::new();
                 if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
                     written = t
@@ -2892,6 +3234,19 @@ impl Workspace {
                 // a column with a default, a trigger or a type coercion means
                 // the stored row is not always the row that was asked for.
                 self.run_tab(tab, cx);
+                // AND WHAT THE OBJECT IS, again, where a write can change it. A
+                // collection described while empty had no fields and so no
+                // `_id` key; the first document put both there, and until it
+                // was asked again that document could not be edited or deleted
+                // ("the engine has not described this object's columns yet").
+                let redescribe = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab)
+                    .is_some_and(|t| t.meta_columns.is_empty() || self.insert_as_document(t));
+                if redescribe {
+                    self.describe_tab(tab);
+                }
             }
             Pending::AwsProfiles => {
                 // Names only. Which of them is usable, and why, is the engine's
@@ -2934,7 +3289,7 @@ impl Workspace {
                         .get("tunnel")
                         .map(|v| v.iter().map(|p| (p.name.clone(), p.spec.clone())).collect())
                         .unwrap_or_default();
-                    if let Some(h) = self.form_window.clone() {
+                    if let Some(h) = self.form_window {
                         let _ = h.update(cx, |form, _, cx| {
                             form.profiles_arrived(names, specs, cx);
                         });
@@ -2943,7 +3298,7 @@ impl Workspace {
                 // And the settings window, which LISTS them: it opens asking
                 // for both kinds, so without this it shows "none yet" over a
                 // list that arrived a moment later.
-                if let Some(h) = self.settings_window.clone() {
+                if let Some(h) = self.settings_window {
                     let (tun, prx) = (self.profile_rows("tunnel"), self.profile_rows("proxy"));
                     let _ = h.update(cx, |w, _, cx| w.profiles_arrived(tun, prx, cx));
                 }
@@ -3005,7 +3360,7 @@ impl Workspace {
             Pending::ConnRemoved { name } => {
                 self.saved.retain(|c| c.name != name);
                 self.ask(Pending::Connections, "store.connections.list", json!({}));
-                self.toast(format!("removed connection: {name}"), false);
+                self.toast(self.lang.fill("toast.conn_removed", &[("name", &name)]), false);
             }
             Pending::ProfileUsers { name } => {
                 let users: Vec<String> =
@@ -3016,13 +3371,21 @@ impl Workspace {
                 // so it needs telling they are here, nothing more.
                 self.poke_settings(cx);
             }
-            Pending::ProfileSaved { kind } => {
+            Pending::ProfileSaved { kind, rename_from, window } => {
                 // Stored. The window goes and the list is asked for again, so a
                 // saved profile is visible at once rather than after a refresh
                 // somebody has to know about.
-                self.close_profile(cx);
+                if window {
+                    self.close_profile(cx);
+                }
+                // Renamed: only now, with the new name stored, is the old one
+                // taken off — the order `Pending::FormSave` keeps for the same
+                // reason.
+                if let Some(old) = rename_from {
+                    self.remove_profile(kind, &old);
+                }
                 self.ask(Pending::Profiles { kind }, "store.profiles.list", json!({ "kind": kind }));
-                self.toast(format!("{kind} profile saved"), false);
+                self.toast(self.lang.fill("toast.profile_saved", &[("kind", &kind)]), false);
             }
             Pending::ProfileRemoved { kind, name } => {
                 // The engine says WHICH connections referred to it. Saying
@@ -3031,13 +3394,11 @@ impl Workspace {
                     serde_json::from_value(v.get("was_used_by").cloned().unwrap_or(json!([])))
                         .unwrap_or_default();
                 if users.is_empty() {
-                    self.toast(format!("removed the {kind} profile {name}"), false);
+                    self.toast(self.lang.fill("toast.profile_removed", &[("kind", &kind), ("name", &name)]), false);
                 } else {
-                    let msg = format!(
-                        "removed {name}, which {} still refer{} to: {}",
-                        if users.len() == 1 { "1 connection" } else { "connections" },
-                        if users.len() == 1 { "s" } else { "" },
-                        users.join(", ")
+                    let msg = self.lang.fill(
+                        "toast.profile_removed_used",
+                        &[("name", &name), ("n", &users.len()), ("users", &users.join(", "))],
                     );
                     self.toast(msg.clone(), true);
                     self.log_push("warn", msg);
@@ -3065,7 +3426,7 @@ impl Workspace {
                     .map(|m| m.values().filter_map(Value::as_u64).sum())
                     .unwrap_or(0);
                 if total > 0 {
-                    self.log_push("info", format!("renamed to {to}; {total} saved items moved with it"),
+                    self.log_push("info", self.lang.fill("log.renamed_moved", &[("to", &to), ("total", &total)]),
                     );
                 }
                 self.ask(
@@ -3105,29 +3466,160 @@ impl Workspace {
         }
     }
 
+    /// Escape leaves whatever is in FRONT, one thing per press.
+    ///
+    /// In the order things are drawn over each other, the topmost first: the
+    /// menu and the palette over everything, then a question, then a card,
+    /// then what is inside a tab. The palette came AFTER the cell editor, so
+    /// Escape with the palette open over a card closed the card underneath;
+    /// and six things — the name row, the destructive card, the write waiting
+    /// to be confirmed, the new-row form, the console's question and the
+    /// "remove this connection?" question — could not be left with Escape at
+    /// all.
+    fn escape(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let active = self.tabs.get(self.active).map(|t| t.id);
+        let tab = self.tabs.get(self.active);
+        if self.menu.is_some() {
+            self.menu = None;
+        } else if self.palette_open {
+            self.palette_open = false;
+        } else if self.confirm_disconnect.is_some() {
+            // Escape on a question means the answer that CHANGES NOTHING,
+            // which here is to keep waiting.
+            self.confirm_disconnect = None;
+        } else if self.confirm_conn_rm.is_some() {
+            self.confirm_conn_rm = None;
+        } else if self.confirm.is_some() {
+            self.confirm = None;
+        } else if self.act_confirm.is_some() {
+            self.act_confirm = None;
+        } else if self.ddl.is_some() {
+            self.ddl = None;
+        } else if self.naming.is_some() {
+            self.naming = None;
+        } else if self.doc_editor.is_some() && self.doc_whole {
+            if let Some(id) = active {
+                self.leave_doc_edit(id, cx);
+            }
+        } else if self.cell_editor.is_some() {
+            // The CELL CARD, from anywhere. Its editor already leaves on
+            // escape, but only while it has the keyboard — and somebody who
+            // has clicked away and wants the card gone presses escape without
+            // thinking about where the focus is.
+            if let Some(tb) = self.tabs.iter_mut().find(|t| Some(t.id) == active) {
+                tb.editing = None;
+            }
+            self.cell_editor = None;
+        } else if tab.is_some_and(|t| t.pending_write.is_some()) {
+            // Back to the form with everything in it, as the card's Cancel.
+            if let Some(tb) = self.tabs.get_mut(self.active) {
+                tb.pending_write = None;
+            }
+        } else if tab.is_some_and(|t| t.confirm.is_some()) {
+            if let Some(tb) = self.tabs.get_mut(self.active) {
+                tb.confirm = None;
+            }
+        } else if tab.is_some_and(|t| t.inserting) {
+            if let Some(id) = active {
+                self.leave_insert(id, cx);
+            }
+        } else if self.export_open {
+            self.export_open = false;
+        } else if tab.is_some_and(|t| t.detail.is_some()) {
+            if let Some(tb) = self.tabs.get_mut(self.active) {
+                tb.detail = None;
+            }
+        } else {
+            // Nothing in front: take focus back from the text field, so the
+            // keys work again.
+            window.focus(&self.focus);
+        }
+        cx.notify();
+    }
+
+    /// Everything learnt about one connection's objects, forgotten. Asked
+    /// again when somebody next opens one.
+    fn forget_schema_cache(&mut self, conn: &str) {
+        let mine = |k: &String| k.starts_with(&format!("{conn}/"));
+        self.node_fields.retain(|k, _| !mine(k));
+        self.node_indexes.retain(|k, _| !mine(k));
+        self.node_sample.retain(|k, _| !mine(k));
+        self.node_sample_cols.retain(|k, _| !mine(k));
+        // An OBJECT that was open folds, so opening it again asks again; a
+        // schema or a folder stays as it was — it has nothing cached.
+        let asked: Vec<String> = self.node_asked.iter().filter(|k| mine(k)).cloned().collect();
+        self.open_nodes.retain(|k| !asked.contains(k));
+        self.node_asked.retain(|k| !mine(k));
+    }
+
     fn on_error(&mut self, what: Pending, e: String, cx: &mut Context<Self>) {
         match what {
+            // Not asked, as far as the next look is concerned: `node_asked`
+            // is what stops a second question, and a question that failed
+            // once — a timeout, a lock — was never asked again until restart.
+            Pending::NodeColumns { key } => {
+                self.node_asked.remove(&key);
+                self.log_push("warn", e);
+            }
             Pending::Execute { tab, task } => {
-                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                // Only the run the tab is still waiting for: a refusal of an
+                // older run must not paint itself over a newer one.
+                let mut asking = false;
+                let mut owned = false;
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab && t.run_task == Some(task)) {
+                    owned = true;
                     t.state = RunState::Failed;
-                    t.error = Some(e.clone());
+                    // Refused for want of a yes: the refusal becomes the
+                    // tab's confirmation card, as it does when the refusal
+                    // comes as a state.
+                    match needs_confirm_from_error(&e) {
+                        Some(reason) => {
+                            t.confirm = Some((t.ran.clone(), reason));
+                            t.error = None;
+                            asking = true;
+                        }
+                        None => t.error = Some(e.clone()),
+                    }
                 }
                 if let Some(t) = self.tasks.iter_mut().find(|t| t.id == task) {
                     let d = t.duration();
                     t.finish(d, Some(e.clone()));
                 }
+                // A step of a multi-statement run refused OUTRIGHT never gets
+                // a `query.state`, so this is the only place that ends it — it
+                // stayed "in progress" for good, and blocked every other run.
+                if owned && !asking && self.multi.as_ref().and_then(|m| m.waiting) == Some(tab) {
+                    self.multi_advance = Some((tab, false));
+                }
                 // The grid shows the error in full; the toast is so it is seen
                 // when the eye is somewhere else.
                 self.toast(e.lines().next().unwrap_or("failed").to_string(), true);
             }
-            Pending::Page { tab } => {
-                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+            Pending::ExportPage { task, .. } => {
+                if self.exporting.as_ref().map(|j| j.task) == Some(task) {
+                    if let Some(job) = self.exporting.take() {
+                        self.abandon_export(job, &e);
+                    }
+                }
+            }
+            Pending::Page { tab, call_id } => {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab && t.call_id == Some(call_id)) {
                     t.state = RunState::Failed;
                     t.error = Some(e);
                 }
             }
-            Pending::BoardRun { tab, tile } | Pending::BoardPage { tab, tile } => {
-                if let Some(p) = self.pane_mut(tab, tile) {
+            Pending::BoardRun { tab, tile, gen } => {
+                if self.board_mut(tab).is_some_and(|b| b.gen == gen) {
+                    if let Some(p) = self.pane_mut(tab, tile) {
+                        p.state = RunState::Failed;
+                        p.error = Some(e);
+                    }
+                }
+            }
+            Pending::BoardPage { tab, tile, call_id } => {
+                self.ask(Pending::Ignore("release"), "query.release", json!({ "call_id": call_id }));
+                if let Some(p) = self.pane_mut(tab, tile).filter(|p| p.call_id == Some(call_id)) {
+                    p.call_id = None;
                     p.state = RunState::Failed;
                     p.error = Some(e);
                 }
@@ -3144,11 +3636,10 @@ impl Workspace {
                 // The engine refuses a board that is wrong and says WHICH tile.
                 // It goes to the toast AND to the log, because the toast
                 // expires and this is the sentence that explains the refusal.
-                self.toast(e.clone(), true);
-                self.log_push("error", e);
+                self.toast(e, true);
             }
             Pending::Connect { name, .. } => {
-                self.status = format!("could not connect to {name}");
+                self.status = self.lang.fill("status.connect_failed", &[("name", &name)]);
                 self.toast(format!("{name}: {e}"), true);
             }
             Pending::Metrics { conn } => {
@@ -3179,7 +3670,7 @@ impl Workspace {
                 // so where the person is looking, rather than in a log nobody
                 // reads.
                 if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
-                    t.error = Some(format!("could not check what this statement does: {e}"));
+                    t.error = Some(self.lang.fill("error.check_failed", &[("e", &e)]));
                     t.state = RunState::Failed;
                 }
                 self.toast(e, true);
@@ -3187,7 +3678,7 @@ impl Workspace {
             Pending::Rename { .. } => {
                 // A refused rename stops here: nothing was saved, nothing was
                 // removed, and the window still holds the typing.
-                if let Some(h) = self.form_window.clone() {
+                if let Some(h) = self.form_window {
                     let _ = h.update(cx, |form, _, cx| f_save_failed(form, e.clone(), cx));
                 }
                 self.toast(e, true);
@@ -3195,7 +3686,7 @@ impl Workspace {
             Pending::FormSave { .. } => {
                 // The window is still open, which is the point: the refusal
                 // goes into it, beside the fields that still hold the typing.
-                if let Some(h) = self.form_window.clone() {
+                if let Some(h) = self.form_window {
                     let _ = h.update(cx, |form, _, cx| f_save_failed(form, e.clone(), cx));
                 }
                 self.toast(e, true);
@@ -3242,8 +3733,18 @@ impl Workspace {
             }
             // A classification that failed is NOT permission to run: the answer
             // was "I do not know", and the whole point is to ask first.
-            Pending::Classify { statement, .. } => self.log_push("error", format!("could not check whether this is destructive, so it was not run: {statement} — {e}"),
-            ),
+            // A TOAST, not only the log: the statement did not run, and
+            // somebody who pressed enter is looking at the console, not at the
+            // log drawer.
+            Pending::Classify { statement, .. } => self.toast(self.lang.fill("toast.classify_failed", &[("statement", &statement), ("why", &e)]), true),
+            // Said, not only logged: the removal the person asked for did
+            // not happen, and the item is still in the list.
+            Pending::SavedRemoved { name, .. } => {
+                self.toast(self.tr("toast.remove_failed").replace("{name}", &name).replace("{why}", &e), true);
+            }
+            // A request whose answer nobody waits for still says WHICH one
+            // failed: "release: no such call" reads, "no such call" does not.
+            Pending::Ignore(what) => self.log_push("error", format!("{what}: {e}")),
             _ => self.log_push("error", e),
         }
     }
@@ -3262,7 +3763,7 @@ impl Workspace {
         // connect; without it the log names the driver and leaves the name
         // empty, which reads as a gap rather than as a wrong answer.
         spec.insert("name".into(), json!(c.name.clone()));
-        self.status = format!("connecting to {name}…");
+        self.status = self.lang.fill("status.connecting", &[("name", &name)]);
         self.ask(
             Pending::Connect { name: c.name.clone(), driver: c.driver.clone() },
             "conn.connect",
@@ -3289,16 +3790,18 @@ impl Workspace {
         if busy.is_empty() {
             return true;
         }
-        // The card names a CONNECTION, so it is the one the running tabs belong
-        // to — whichever that is, stopping its statements is the thing being
-        // offered.
-        let conn = self
+        // ONE question for the whole window, with EVERY running statement in
+        // it under its connection. It named the first busy connection only,
+        // so answering it stopped that one, and the corner then asked again
+        // about the next — once per connection. The empty name is "all of
+        // them"; see `busy_el`.
+        let busy: Vec<String> = self
             .tabs
             .iter()
-            .find(|t| t.state == RunState::Running)
-            .map(|t| t.conn_name.clone())
-            .unwrap_or_default();
-        self.confirm_disconnect = Some((conn, busy));
+            .filter(|t| t.state == RunState::Running)
+            .map(|t| format!("{}: {}", t.conn_name, t.title))
+            .collect();
+        self.confirm_disconnect = Some((String::new(), busy));
         cx.notify();
         false
     }
@@ -3327,6 +3830,9 @@ impl Workspace {
     fn disconnect_now(&mut self, name: &str) {
         let Some(live) = self.live(name) else { return };
         let (conn_id, name) = (live.conn_id, live.name.clone());
+        // Closed ON PURPOSE, so no longer one to bring back: `write_session`
+        // keeps whatever is still waiting in `restore.connections`.
+        self.restore.connections.retain(|n| *n != name);
         self.ask(
             Pending::Disconnect { name },
             "conn.disconnect",
@@ -3372,8 +3878,7 @@ impl Workspace {
             .map(|m| m.browse_for(kind).to_string())
             .unwrap_or_default();
         if template.is_empty() {
-            self.log_push("warn", format!("the {driver} driver declares no browse statement (engine older than protocol 3)"),
-            );
+            self.toast(self.lang.fill("toast.no_browse", &[("driver", &driver)]), true);
             return;
         }
         let title = match schema.filter(|s| !s.is_empty()) {
@@ -3403,14 +3908,14 @@ impl Workspace {
                 "schema.columns",
                 json!({ "conn_id": conn_id, "object": objref }),
             );
-            if meta.as_ref().map_or(false, |m| m.caps.indexes) {
+            if meta.as_ref().is_some_and(|m| m.caps.indexes) {
                 self.ask(
                     Pending::Indexes { tab: id },
                     "schema.indexes",
                     json!({ "conn_id": conn_id, "object": objref }),
                 );
             }
-            if meta.as_ref().map_or(false, |m| m.caps.ddl) {
+            if meta.as_ref().is_some_and(|m| m.caps.ddl) {
                 self.ask(
                     Pending::Ddl { tab: id },
                     "schema.ddl",
@@ -3488,8 +3993,16 @@ impl Workspace {
         let (theme, scale, font) = (self.theme.clone(), self.scale, self.font_family.clone());
         let colors = input_colors(&self.theme);
         let text = statement.to_string();
+        // `#` is a comment only where the DIALECT says so: MySQL's family and
+        // ClickHouse. In PostgreSQL it is an operator.
+        let driver = self.tabs.iter().find(|t| t.id == tab_id).map(|t| t.driver.clone()).unwrap_or_default();
+        let hash = matches!(driver.as_str(), "mysql" | "mariadb" | "clickhouse");
+        let lang = self.lang;
         let ed = cx.new(|cx| {
-            crate::editor_el::Editor::new(&text, flavour, colors, theme, scale, font, cx)
+            let mut e = crate::editor_el::Editor::new(&text, flavour, colors, theme, scale, font, cx);
+            e.set_hash_comments(hash);
+            e.set_lang(lang);
+            e
         });
         cx.subscribe(&ed, move |this, ed, ev: &crate::editor_el::EditorEvent, cx| {
             match ev {
@@ -3508,6 +4021,10 @@ impl Workspace {
                 }
                 crate::editor_el::EditorEvent::RunNewTab => {
                     this.run_in_new_tab(tab_id, cx);
+                }
+                crate::editor_el::EditorEvent::RunAtCaret(text, at) => {
+                    this.sync_tab_from_inputs(tab_id, cx);
+                    this.run_at_caret(tab_id, text.clone(), *at, cx);
                 }
                 // Escape in the editor with nothing of its own in front: the
                 // keyboard comes back to the window, where the grid's keys are.
@@ -3561,7 +4078,7 @@ impl Workspace {
         let has = self
             .live(conn)
             .and_then(|l| self.meta(&l.driver))
-            .map_or(false, |m| m.caps.indexes);
+            .is_some_and(|m| m.caps.indexes);
         if has {
             self.ask(
                 Pending::NodeIndexes { key: key.to_string() },
@@ -3576,7 +4093,7 @@ impl Workspace {
         let declares = self
             .live(conn)
             .and_then(|l| self.meta(&l.driver))
-            .map_or(true, |m| m.is_structured() || m.caps.sql);
+            .is_none_or(|m| m.is_structured() || m.caps.sql);
         if !declares {
             let Some(meta) = self.live(conn).and_then(|l| self.meta(&l.driver)) else { return };
             let sql = lode_proto::render_full(
@@ -3606,7 +4123,7 @@ impl Workspace {
     /// query or a history line already does: it puts text where text goes.
     fn insert_into_editor(&mut self, name: &str, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(self.active) else {
-            self.toast(format!("{name} — no tab to put it in"), true);
+            self.toast(self.lang.fill("toast.no_tab_for", &[("name", &name)]), true);
             return;
         };
         let tab_id = tab.id;
@@ -3614,7 +4131,7 @@ impl Workspace {
         // instead, and guessing which of them a column name belongs in would be
         // a guess about somebody's query.
         let Some(ed) = self.editors.get(&tab_id).cloned() else {
-            self.toast(format!("{name} — this tab has no statement to add to"), true);
+            self.toast(self.lang.fill("toast.no_statement_for", &[("name", &name)]), true);
             return;
         };
         let add = name.to_string();
@@ -3726,7 +4243,7 @@ impl Workspace {
         if sql.trim().is_empty() {
             return;
         }
-        let title = crate::workspace::draft_title(&sql);
+        let title = crate::workspace::draft_title_or(&sql, self.lang.tr("tab.draft"));
         let _ = driver;
         self.run_statement_titled(&conn, &title, &sql, false, cx);
     }
@@ -3767,7 +4284,7 @@ impl Workspace {
         // answer is not asked, and the whole text goes as one statement —
         // which is what this client did before, and what the server will
         // either accept or complain about in its own words.
-        if self.hello.as_ref().is_some_and(|h| h.proto >= 21) && self.multi.is_none() {
+        if self.hello.as_ref().is_some_and(|h| h.proto >= 21) {
             self.ask(
                 Pending::Split { tab: tab_id },
                 "query.split",
@@ -3779,6 +4296,34 @@ impl Workspace {
             Pending::ClassifyTab { tab: tab_id, statement: statement.clone() },
             "query.classify",
             json!({ "driver": driver, "statement": statement }),
+        );
+    }
+
+    /// Run only the statement the caret is in. The ENGINE splits, because it
+    /// knows the dialect; an engine too old to split runs the whole text, as
+    /// Ctrl-Enter would.
+    fn run_at_caret(&mut self, tab_id: u64, text: String, at: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else { return };
+        // A SCRIPT tab has no statements: Alt-Enter runs the script, as
+        // Ctrl-Enter does — sending its body to the database as SQL was the
+        // one thing it must not do.
+        if tab.script.is_some() {
+            self.run_tab(tab_id, cx);
+            return;
+        }
+        if text.trim().is_empty() {
+            return;
+        }
+        tab.confirm = None;
+        let driver = tab.driver.clone();
+        if !self.hello.as_ref().is_some_and(|h| h.proto >= 21) {
+            self.run_one(tab_id, text);
+            return;
+        }
+        self.ask(
+            Pending::SplitAt { tab: tab_id, text: text.clone(), at },
+            "query.split",
+            json!({ "driver": driver, "text": text }),
         );
     }
 
@@ -3807,7 +4352,7 @@ impl Workspace {
         if m.at >= m.stmts.len() {
             let n = m.stmts.len();
             self.multi = None;
-            self.status = format!("ran {n} statement(s)");
+            self.status = self.lang.fill("status.ran_n", &[("n", &n)]);
             cx.notify();
             return;
         }
@@ -3815,13 +4360,21 @@ impl Workspace {
             (m.conn.clone(), m.title.clone(), m.at, m.stmts.len());
         let stmt = m.stmts[at].clone();
         m.at += 1;
-        let id = self.next_tab;
-        self.run_statement_titled(&conn, &format!("{title} ({}/{n})", at + 1), &stmt, false, cx);
-        // WHICH tab to wait for. `run_statement_titled` takes the next id, so
-        // this is it — and waiting on the right one is what makes the next
-        // statement start after this one rather than beside it.
-        if let Some(m) = self.multi.as_mut() {
-            m.waiting = Some(id);
+        // WHICH tab to wait for — the one the step was actually started in,
+        // which is what makes the next statement start after this one rather
+        // than beside it. A step that could not start at all (the connection
+        // went away) ends the run: waiting on a tab that never existed left it
+        // "in progress" for good.
+        match self.run_statement_titled(&conn, &format!("{title} ({}/{n})", at + 1), &stmt, false, cx) {
+            Some(id) => {
+                if let Some(m) = self.multi.as_mut() {
+                    m.waiting = Some(id);
+                }
+            }
+            None => {
+                self.multi = None;
+                self.toast(self.tr("multi.not_started").replace("{at}", &(at + 1).to_string()), true);
+            }
         }
     }
 
@@ -3838,7 +4391,7 @@ impl Workspace {
         if !ok {
             let (at, n) = (m.at, m.stmts.len());
             self.multi = None;
-            self.toast(format!("stopped at statement {at} of {n}"), true);
+            self.toast(self.lang.fill("toast.stopped_at", &[("at", &at), ("n", &n)]), true);
             cx.notify();
             return;
         }
@@ -3854,7 +4407,7 @@ impl Workspace {
         let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else { return };
         let (conn_name, title) = (self.tabs[idx].conn_name.clone(), self.tabs[idx].title.clone());
         let Some(live) = self.live(&conn_name) else {
-            self.log_push("warn", format!("{conn_name} is not connected"));
+            self.toast(self.tr("toast.not_connected").replace("{name}", &conn_name), true);
             return;
         };
         let conn_id = live.conn_id;
@@ -3886,6 +4439,7 @@ impl Workspace {
         }
         let task_id = self.next_task;
         self.next_task += 1;
+        self.tabs[idx].run_task = Some(task_id);
         self.tasks.push(Task::new(task_id, format!("{conn_name} · {title}")));
         if self.tasks.len() > 100 {
             self.tasks.remove(0);
@@ -3910,25 +4464,39 @@ impl Workspace {
             .collect();
         self.restore.tabs.retain(|t| t.conn != conn);
         for t in mine {
+            // Whether this is the one that was in front; see `restore_front`.
+            let front = self.restore_front.as_ref() == Some(&t);
+            let before = self.tabs.len();
+            self.reopen_one(&t, cx);
+            if front && self.tabs.len() > before {
+                self.active = self.tabs.len() - 1;
+                self.restore_front = None;
+            }
+        }
+    }
+
+    /// Reopen one remembered tab. See `reopen_tabs_for`.
+    fn reopen_one(&mut self, t: &SessionTab, cx: &mut Context<Self>) {
+        {
             // A dashboard tab. It comes back by NAME and reloads its layout
             // from the engine rather than from the session file, so a board
             // rearranged in the editor is the board that reopens here.
             if t.kind == "dashboard" {
                 self.open_board(&t.conn, &t.name, cx);
-                continue;
+                return;
             }
             if t.kind == "diagram" {
                 self.open_diagram(&t.conn, cx);
-                continue;
+                return;
             }
             if t.name.is_empty() {
                 // A typed tab. It comes back with its words in the box and
                 // NOTHING run: a statement someone was halfway through writing
                 // is not a statement they asked for, and re-running it on a
                 // restart is how a client deletes a table nobody asked it to.
-                let title = if t.title.is_empty() { "Draft".into() } else { t.title.clone() };
+                let title = if t.title.is_empty() { self.tr("tab.draft").to_string() } else { t.title.clone() };
                 self.open_draft(&t.conn, &title, &t.draft, cx);
-                continue;
+                return;
             }
             self.open_object(&t.conn, &t.name, t.schema.as_deref(), &t.kind, cx);
             if let Some(tab) = self.tabs.last_mut() {
@@ -3948,9 +4516,6 @@ impl Workspace {
                 };
                 tab.detail = t.detail;
             }
-        }
-        if self.restore.active < self.tabs.len() {
-            self.active = self.restore.active;
         }
     }
 
@@ -3997,11 +4562,21 @@ impl Workspace {
     }
 
     fn write_session(&self) {
+        // WHAT IS OPEN, AND WHAT IS STILL WAITING TO BE. A connection that has
+        // not come back yet — a VPN that is down, a password not yet given, an
+        // engine restarting — is still open as far as the person is concerned,
+        // and so are its tabs and the drafts in them. Writing only what is live
+        // deleted all of them on the first `remember()` after start.
+        let live: Vec<String> = self.conns.iter().map(|c| c.name.clone()).collect();
+        let connections = session::with_waiting(&live, &self.restore.connections);
         session::save(&Session {
-            connections: self.conns.iter().map(|c| c.name.clone()).collect(),
+            connections,
             tabs: self
                 .tabs
                 .iter()
+                // The activity and instance tabs are the window's, not a
+                // connection's, and are opened again from the rail.
+                .filter(|t| t.tool.is_none())
                 .map(|t| {
                     let (name, schema) = t.object.clone().unzip();
                     // A dashboard tab is remembered by NAME and nothing else.
@@ -4072,8 +4647,15 @@ impl Workspace {
                         detail: t.detail,
                     }
                 })
+                // The tabs still waiting for their connection, after the open
+                // ones, so `active` (an index into the open ones) stays right.
+                // A connection that has since been REMOVED is not waiting for
+                // anything, so its tabs go (once the saved list is known).
+                .chain(self.restore.tabs.iter().filter(|&t| {
+                    self.saved.is_empty() || self.saved.iter().any(|c| c.name == t.conn)
+                }).cloned())
                 .collect(),
-            active: self.active,
+            active: self.tabs[..self.active.min(self.tabs.len())].iter().filter(|t| t.tool.is_none()).count(),
             theme: Some(self.theme_name.clone()),
             json_indent: Some(self.json_indent),
             panel_hidden: Some(self.panel_hidden).filter(|x| *x),
@@ -4086,7 +4668,7 @@ impl Workspace {
             // next start from whatever the text font is, and writing it here
             // would freeze it — change the text font and the icons would stay
             // behind in the font that went with the old one.
-            icon_font: Some(self.icon_family.clone()).filter(|_| self.icon_font_chosen),
+            icon_font: self.icon_font_chosen.then(|| self.icon_family.clone()),
             // Nothing opens or closes a settings group any more — the panel
             // became a window with categories. The field stays in the file's
             // shape so a session written by an older build still parses.
@@ -4101,12 +4683,8 @@ impl Workspace {
                 .filter(|v| *v != crate::metrics::DEFAULT_ICON),
             panel_w: self.scale.panel_set(),
             rail: match self.rail {
-                Rail::Connections => "connections",
-                Rail::Instance => "instance",
-                Rail::History => "history",
-                Rail::Audit => "audit",
-                Rail::Tasks => "tasks",
                 Rail::Scripts => "scripts",
+                _ => "connections",
             }
             .into(),
         });
@@ -4121,11 +4699,45 @@ impl Workspace {
                 let running = self.tabs[pos].state == RunState::Running;
                 self.let_go_of_call(call, running);
             }
+            // A board's tiles are calls of their own, and the tab is all that
+            // was waiting for them.
+            let tiles: Vec<u64> = self
+                .board_calls
+                .iter()
+                .filter(|(_, (t, _))| *t == id)
+                .map(|(c, _)| *c)
+                .collect();
+            for call_id in tiles {
+                self.ask(Pending::Ignore("cancel"), "query.cancel", json!({ "call_id": call_id }));
+            }
+            // A running SCRIPT goes on running on the engine when its tab is
+            // closed, and the tab was the only place with a Stop.
+            if let Some(run_id) = self.tabs[pos].script.as_ref().and_then(|sc| sc.run_id) {
+                self.ask(Pending::Ignore("script.cancel"), "script.cancel", json!({ "run_id": run_id }));
+            }
+            // A multi-statement run whose card or current step was in this
+            // tab can never advance: left set, it also kept every other tab
+            // from splitting its text, for the rest of the session.
+            if self.multi.as_ref().is_some_and(|m| m.tab == id || m.waiting == Some(id)) {
+                self.multi = None;
+                self.toast(self.tr("multi.stopped_closed").to_string(), true);
+            }
             self.tabs.remove(pos);
             self.inputs.retain(|(t, _), _| *t != id);
             self.editors.remove(&id);
-            if self.active >= self.tabs.len() {
-                self.active = self.tabs.len().saturating_sub(1);
+            self.active = crate::workspace::active_after_close(self.active, pos, self.tabs.len());
+            // And everything else that was ABOUT this tab, or it outlives it:
+            // a cell editor drawn over a grid that is gone, a hover on a chart
+            // that is gone, a ctrl-tab target that is gone.
+            self.mru.retain(|t| *t != id);
+            if self.cell_editor.as_ref().is_some_and(|(t, _)| *t == id) {
+                self.cell_editor = None;
+            }
+            if self.doc_editor.as_ref().is_some_and(|(t, _)| *t == id) {
+                self.doc_editor = None;
+            }
+            if self.chart_hover.is_some_and(|(t, _)| t == id) {
+                self.chart_hover = None;
             }
             self.remember();
         }
@@ -4139,6 +4751,11 @@ impl Workspace {
         if tab.state != RunState::Done {
             return;
         }
+        // Back from the first page is nowhere. Asking for it anyway re-read
+        // page one and threw the sort away.
+        if pages < 0 && tab.from == 0 {
+            return;
+        }
         let from = if pages >= 0 {
             if !tab.has_more {
                 return;
@@ -4149,7 +4766,7 @@ impl Workspace {
         };
         let tab_id = tab.id;
         self.ask(
-            Pending::Page { tab: tab_id },
+            Pending::Page { tab: tab_id, call_id },
             "query.page",
             json!({ "call_id": call_id, "from": from, "n": PAGE }),
         );
@@ -4160,7 +4777,7 @@ impl Workspace {
     /// in that driver's language.
     fn console_submit(&mut self, line: String, _cx: &mut Context<Self>) {
         let Some(conn) = self.target_conn() else {
-            self.log_push("warn", "nothing is connected".into());
+            self.toast(self.tr("toast.nothing_connected").to_string(), true);
             return;
         };
         let Some(live) = self.live(&conn) else { return };
@@ -4193,8 +4810,8 @@ impl Workspace {
         statement: &str,
         confirm: bool,
         cx: &mut Context<Self>,
-    ) {
-        let Some(live) = self.live(conn) else { return };
+    ) -> Option<u64> {
+        let live = self.live(conn)?;
         let driver = live.driver.clone();
         let meta = self.meta(&driver).cloned();
         let id = self.next_tab;
@@ -4212,6 +4829,7 @@ impl Workspace {
         // said yes to — the console would look broken, correctly but uselessly.
         let stmt = statement.to_string();
         self.run_tab_confirmed(id, &stmt, confirm);
+        Some(id)
     }
 
     /// Open the connection window. Editing passes what is stored; adding passes
@@ -4226,8 +4844,14 @@ impl Workspace {
         // is gone. And when it is still there, the useful answer is not
         // silence but the window itself, brought to the front.
         // Two connection windows would fight over the same saved connection.
-        if let Some(h) = self.form_window.clone() {
+        if let Some(h) = self.form_window {
             if h.update(cx, |_, window, _| window.activate_window()).is_ok() {
+                // SAID: "edit" on a second connection raised the window of
+                // the first one, and somebody typed into it believing it was
+                // the second.
+                if existing.is_some() {
+                    self.toast(self.tr("toast.form_busy").to_string(), true);
+                }
                 return;
             }
             self.form_window = None;
@@ -4259,8 +4883,8 @@ impl Workspace {
         self.ask_profiles();
         let me = cx.entity().downgrade();
         let title = match &existing {
-            Some((_, d, _)) => format!("lode — Edit {d} connection"),
-            None => "lode — New connection".to_string(),
+            Some((_, d, _)) => self.lang.fill("window.edit_conn", &[("driver", d)]),
+            None => self.tr("window.new_conn").to_string(),
         };
         let look = self.look();
         // PUSHED, like everything else this window is given: it cannot read the
@@ -4299,7 +4923,7 @@ impl Workspace {
         );
         match opened {
             Ok(h) => self.form_window = Some(h),
-            Err(e) => self.log_push("error", format!("could not open the window: {e}")),
+            Err(e) => self.toast(self.lang.fill("toast.window_failed", &[("why", &e)]), true),
         }
     }
 
@@ -4323,7 +4947,7 @@ impl Workspace {
         // of the session. `update` is the question: it fails when the window
         // is gone. And when it is still there, the useful answer is not
         // silence but the window itself, brought to the front.
-        if let Some(h) = self.profile_window.clone() {
+        if let Some(h) = self.profile_window {
             if h.update(cx, |_, window, _| window.activate_window()).is_ok() {
                 return;
             }
@@ -4344,8 +4968,8 @@ impl Workspace {
             .unwrap_or_default();
         let me = cx.entity().downgrade();
         let title = match &existing {
-            Some((n, _)) => format!("lode — {kind} {n}"),
-            None => format!("lode — New {kind}"),
+            Some((n, _)) => self.lang.fill("window.edit_profile", &[("kind", &self.tr(crate::workspace::profile_kind_key(kind))), ("name", n)]),
+            None => self.lang.fill("window.new_profile", &[("kind", &self.tr(crate::workspace::profile_kind_key(kind)))]),
         };
         let look = self.look();
         let (w, h) = self.scale.window(crate::metrics::Window::Profile);
@@ -4364,7 +4988,7 @@ impl Workspace {
         );
         match opened {
             Ok(h) => self.profile_window = Some(h),
-            Err(e) => self.log_push("error", format!("could not open the window: {e}")),
+            Err(e) => self.toast(self.lang.fill("toast.window_failed", &[("why", &e)]), true),
         }
     }
 
@@ -4381,7 +5005,7 @@ impl Workspace {
         // of the session. `update` is the question: it fails when the window
         // is gone. And when it is still there, the useful answer is not
         // silence but the window itself, brought to the front.
-        if let Some(h) = self.settings_window.clone() {
+        if let Some(h) = self.settings_window {
             if h.update(cx, |_, window, _| window.activate_window()).is_ok() {
                 return;
             }
@@ -4401,12 +5025,12 @@ impl Workspace {
             .as_ref()
             .map(|h| {
                 vec![
-                    ("Protocol".into(), h.proto.to_string()),
-                    ("Drivers".into(), h.drivers.len().to_string()),
-                    ("Theme".into(), self.theme_name.clone()),
-                    ("Themes found".into(), self.themes.len().to_string()),
-                    ("Text font".into(), self.font_family.clone()),
-                    ("Icon font".into(), self.icon_family.clone()),
+                    (self.tr("about.protocol").to_string(), h.proto.to_string()),
+                    (self.tr("about.drivers").to_string(), h.drivers.len().to_string()),
+                    (self.tr("about.theme").to_string(), self.theme_name.clone()),
+                    (self.tr("about.themes_found").to_string(), self.themes.len().to_string()),
+                    (self.tr("about.text_font").to_string(), self.font_family.clone()),
+                    (self.tr("about.icon_font").to_string(), self.icon_family.clone()),
                 ]
             })
             .unwrap_or_default();
@@ -4422,10 +5046,10 @@ impl Workspace {
         // Both cost a round trip and neither is wanted until somebody looks at
         // the page that reports it — so they are asked for HERE, when the
         // window opens, rather than at startup.
-        if self.hello.as_ref().map_or(false, |h| h.proto >= 11) {
+        if self.hello.as_ref().is_some_and(|h| h.proto >= 11) {
             self.ask(Pending::AccessList, "access.list", json!({}));
         }
-        if self.hello.as_ref().map_or(false, |h| h.proto >= 12) {
+        if self.hello.as_ref().is_some_and(|h| h.proto >= 12) {
             self.ask(Pending::Approvals, "approvals.list", json!({}));
         }
         let users: std::collections::BTreeMap<String, Vec<String>> = self
@@ -4441,7 +5065,7 @@ impl Workspace {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("lode — Settings".into()),
+                    title: Some(self.tr("window.settings")),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -4456,7 +5080,7 @@ impl Workspace {
         );
         match opened {
             Ok(h) => self.settings_window = Some(h),
-            Err(e) => self.log_push("error", format!("could not open the window: {e}")),
+            Err(e) => self.toast(self.lang.fill("toast.window_failed", &[("why", &e)]), true),
         }
     }
 
@@ -4464,13 +5088,6 @@ impl Workspace {
     /// closing itself and is mid-update.
     pub fn forget_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_window = None;
-        cx.notify();
-    }
-
-    pub fn close_settings(&mut self, cx: &mut Context<Self>) {
-        if let Some(h) = self.settings_window.take() {
-            let _ = h.update(cx, |_, window, _| window.remove_window());
-        }
         cx.notify();
     }
 
@@ -4557,9 +5174,16 @@ impl Workspace {
 
     /// Store one, under a name. Saving over a name replaces it, which is how a
     /// profile is edited: one bastion, one entry, changed in one place.
-    pub fn save_profile(&mut self, kind: &'static str, name: String, spec: Value) {
+    pub fn save_profile(
+        &mut self,
+        kind: &'static str,
+        name: String,
+        spec: Value,
+        rename_from: Option<String>,
+        window: bool,
+    ) {
         self.ask(
-            Pending::ProfileSaved { kind },
+            Pending::ProfileSaved { kind, rename_from, window },
             "store.profiles.save",
             json!({ "kind": kind, "name": name, "spec": spec }),
         );
@@ -4588,7 +5212,16 @@ impl Workspace {
         spec: Value,
         renamed_from: Option<String>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<String> {
+        // A NAME THAT IS TAKEN is refused here. The store's save is an
+        // upsert, so a new connection given the name of an existing one
+        // silently replaced it — somebody else's host, user and password
+        // gone, under a name that still looked right in the list. Saving the
+        // one being edited under its own name is the only overwrite meant.
+        let taken = self.saved.iter().any(|c| c.name == name);
+        if taken && renamed_from.as_deref() != Some(name.as_str()) {
+            return Some(self.tr("form.name_taken").replace("{name}", &name));
+        }
         let rename_from = renamed_from.filter(|o| *o != name);
         // **An engine that can rename, renames.** Saved queries, charts,
         // dashboards and scripts are scoped to the connection's NAME: a save
@@ -4596,14 +5229,14 @@ impl Workspace {
         // them pointing at a name nothing answers to. `store.connections.rename`
         // (protocol 15) moves them in one transaction; the save that follows
         // writes the edited spec onto the renamed row.
-        let engine_renames = self.hello.as_ref().map_or(false, |h| h.proto >= 15);
+        let engine_renames = self.hello.as_ref().is_some_and(|h| h.proto >= 15);
         if let (true, Some(old)) = (engine_renames, rename_from.clone()) {
             self.ask(
                 Pending::Rename { to: name.clone(), driver: driver.clone(), spec: spec.clone() },
                 "store.connections.rename",
                 json!({ "from": old, "to": name }),
             );
-            return;
+            return None;
         }
         // Older engine: a save under the new name and a removal of the old, but
         // SEQUENTIAL, not parallel. Fired together, a refused save left the old
@@ -4622,6 +5255,7 @@ impl Workspace {
         // The repaint IS needed: the status line already says the save is in
         // flight, and nothing else this frame asks for one.
         cx.notify();
+        None
     }
 
     /// Save the active tab's statement under its title, for this connection.
@@ -4652,7 +5286,7 @@ impl Workspace {
         if name.is_empty() && !matches!(what, NameFor::Folder(_)) {
             let whose = what.what();
             self.naming = Some(what);
-            self.toast(format!("a {whose} needs a name"), true);
+            self.toast(self.lang.fill("toast.needs_name", &[("what", &whose)]), true);
             return;
         }
         match what {
@@ -4679,8 +5313,12 @@ impl Workspace {
         } else {
             Value::String(folder.trim().to_string())
         };
+        // The save answers `{"saved": true}`, which is not a list — read as
+        // `Pending::Connections` it emptied `saved` and, the list now being
+        // empty, opened the "New connection" form. The list that follows is
+        // what refreshes the panel.
         self.ask(
-            Pending::Connections,
+            Pending::Ignore("folder"),
             "store.connections.save",
             json!({ "name": name, "driver": driver, "spec": spec, "group": group }),
         );
@@ -4708,8 +5346,8 @@ impl Workspace {
             "store.queries.list",
             json!({ "conn": conn }),
         );
-        self.status = format!("saved query: {name}");
-        self.toast(format!("saved query: {name}"), false);
+        self.status = self.lang.fill("toast.query_saved", &[("name", &name)]);
+        self.toast(self.status.clone(), false);
     }
 
     /// Open a statement in its own tab on a connection — used by the history
@@ -4718,7 +5356,7 @@ impl Workspace {
         if self.live(conn).is_none() {
             // A click that does nothing at all reads as a broken list, so this
             // one says why in the corner as well as in the log.
-            self.toast(format!("{conn} is not connected"), true);
+            self.toast(self.lang.fill("toast.not_connected", &[("name", &conn)]), true);
             return;
         }
         // **It LOADS, it does not run.** A click in the history ran the
@@ -4728,21 +5366,27 @@ impl Workspace {
         // the editor, where it can be read, changed, and run with ctrl-enter.
         //
         // Into the tab IN FRONT when it belongs to this connection and holds
-        // nothing that would be lost; a tab of its own otherwise.
-        let here = self
-            .tabs
-            .get(self.active)
-            .filter(|t| t.conn_name == conn && t.board.is_none() && t.object.is_none())
-            .map(|t| t.id);
-        match here.and_then(|id| self.editors.get(&id).cloned().map(|e| (id, e))) {
+        // nothing that would be lost; a tab of its own otherwise. "Nothing
+        // that would be lost" is `Tab::pristine`, asked of what the editor
+        // holds NOW — the comment said so before the code did, and a click in
+        // History wrote over a half-written statement with no way back.
+        let here = self.tabs.get(self.active).and_then(|t| {
+            let ed = self.editors.get(&t.id)?;
+            let typed = ed.read(cx).text();
+            (t.conn_name == conn && t.pristine(&typed)).then(|| (t.id, ed.clone()))
+        });
+        match here {
             Some((id, ed)) => {
                 let text = sql.to_string();
                 ed.update(cx, |e, cx| e.set_text(&text, cx));
                 if let Some(tb) = self.tabs.iter_mut().find(|t| t.id == id) {
                     tb.sql = sql.to_string();
+                    // Ours, so the NEXT click may replace it as well — until
+                    // somebody edits it, which makes it theirs.
+                    tb.rendered = sql.to_string();
                     tb.title = title.to_string();
                 }
-                self.status = format!("loaded: {title}");
+                self.status = self.lang.fill("status.loaded", &[("title", &title)]);
                 self.remember();
                 cx.notify();
             }
@@ -4772,21 +5416,48 @@ impl Workspace {
     /// says so — an export that quietly paged the whole table in the background
     /// is a different feature with a different cost.
     fn write_export(&mut self, cx: &mut Context<Self>) {
-        let path = self.export_path.read(cx).text().trim().to_string();
-        if path.is_empty() {
-            return;
-        }
+        let Some(target) = self.export_target(cx) else { return };
+        let path = target.display().to_string();
         let fmt = self.export_format;
-        let msg = match self.tabs.get(self.active) {
-            Some(t) if !t.rows.is_empty() => {
-                match export::write(std::path::Path::new(&path), &t.columns, &t.rows, fmt) {
-                    Ok(n) => format!("wrote {n} row(s) to {path}"),
-                    Err(e) => format!("could not write {path}: {e}"),
-                }
-            }
-            _ => "nothing loaded to export".to_string(),
+        let (msg, bad) = match self.tabs.get(self.active) {
+            Some(t) if !t.rows.is_empty() => match export::write(&target, &t.columns, &t.rows, fmt) {
+                Ok(n) => (self.tr("export.wrote").replace("{n}", &n.to_string()).replace("{path}", &path), false),
+                Err(e) => (self.tr("export.failed").replace("{path}", &path).replace("{why}", &e.to_string()), true),
+            },
+            _ => (self.tr("export.nothing").to_string(), true),
         };
+        // SAID, not only put in the status line: an export that failed and
+        // reported it where nobody was looking is an export somebody trusts.
+        self.toast(msg.clone(), bad);
         self.status = msg;
+    }
+
+    /// Where the export goes, or `None` having said why not.
+    ///
+    /// `~/` and a relative path are under the home folder (see
+    /// `export::resolve_path`), and a file that is already there is replaced
+    /// only on the second press.
+    fn export_target(&mut self, cx: &mut Context<Self>) -> Option<std::path::PathBuf> {
+        let typed = self.export_path.read(cx).text().to_string();
+        if typed.trim().is_empty() {
+            self.toast(self.tr("toast.name_file").to_string(), true);
+            return None;
+        }
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let target = match export::resolve_path(&typed, home.as_deref()) {
+            Ok(p) => p,
+            Err(key) => {
+                self.toast(self.tr(key).to_string(), true);
+                return None;
+            }
+        };
+        if target.exists() && self.export_overwrite.as_ref() != Some(&target) {
+            self.toast(self.tr("export.exists").replace("{path}", &target.display().to_string()), true);
+            self.export_overwrite = Some(target);
+            return None;
+        }
+        self.export_overwrite = None;
+        Some(target)
     }
 
     /// What the word under a tab's cursor could become.
@@ -4839,11 +5510,6 @@ impl Workspace {
     /// the file matches what is on screen. The engine buffers the call's rows,
     /// which is what makes that possible.
     fn start_export_all(&mut self, cx: &mut Context<Self>) {
-        let path = self.export_path.read(cx).text().trim().to_string();
-        if path.is_empty() {
-            self.toast(self.tr("toast.name_file").to_string(), true);
-            return;
-        }
         if self.exporting.is_some() {
             self.toast(self.tr("toast.export_busy").to_string(), true);
             return;
@@ -4853,25 +5519,30 @@ impl Workspace {
             self.toast(self.tr("toast.run_first").to_string(), true);
             return;
         };
+        // A call still RUNNING has no pages to give: the engine answers "not
+        // ready", and an export started then used to wait for an answer that
+        // never came.
+        if tab.state != RunState::Done {
+            self.toast(self.tr("export.wait_run").to_string(), true);
+            return;
+        }
         let (tab_id, columns, total) = (tab.id, tab.columns.clone(), tab.total);
-        let writer = match crate::export::Streaming::new(
-            std::path::Path::new(&path),
-            &columns,
-            self.export_format,
-        ) {
+        let Some(target) = self.export_target(cx) else { return };
+        let path = target.display().to_string();
+        let writer = match crate::export::Streaming::new(&target, &columns, self.export_format) {
             Ok(w) => w,
             Err(e) => {
-                self.toast(format!("could not open {path}: {e}"), true);
+                self.toast(self.lang.fill("toast.open_failed", &[("path", &path), ("why", &e)]), true);
                 return;
             }
         };
         let task = self.next_task;
         self.next_task += 1;
-        self.tasks.push(Task::new(task, format!("export \u{2192} {path}")));
-        self.exporting = Some(Exporting { tab: tab_id, call_id, task, at: 0, writer, total });
+        self.tasks.push(Task::new(task, self.lang.fill("task.export_to", &[("path", &path)])));
+        self.exporting = Some(Exporting { tab: tab_id, call_id, task, at: 0, writer, total, resume: false });
         // The first page. Each answer asks for the next, which is the loop.
         self.ask(
-            Pending::ExportPage,
+            Pending::ExportPage { task, from: 0 },
             "query.page",
             json!({ "call_id": call_id, "from": 0, "n": PAGE }),
         );
@@ -4884,8 +5555,7 @@ impl Workspace {
         let got = page.rows.len();
         if let Err(e) = job.writer.push(&page.rows) {
             let n = job.writer.written();
-            self.finish_export_task(job.task, Some(format!("after {n} row(s): {e}")));
-            self.toast(format!("the export failed: {e}"), true);
+            self.abandon_export(job, &self.lang.fill("export.after_rows", &[("n", &n), ("e", &e)]));
             return;
         }
         job.at += got;
@@ -4895,15 +5565,16 @@ impl Workspace {
         let more = page.has_more && got > 0;
         if !more {
             let path = job.writer.path().display().to_string();
+            self.release_if_orphan(job.call_id);
             match job.writer.finish() {
                 Ok(n) => {
                     self.finish_export_task(job.task, None);
-                    self.status = format!("wrote {n} row(s) to {path}");
-                    self.toast(format!("wrote {n} row(s)"), false);
+                    self.status = self.tr("export.wrote").replace("{n}", &n.to_string()).replace("{path}", &path);
+                    self.toast(self.lang.fill("toast.wrote_n", &[("n", &n)]), false);
                 }
                 Err(e) => {
                     self.finish_export_task(job.task, Some(e.to_string()));
-                    self.toast(format!("the export could not be closed: {e}"), true);
+                    self.toast(self.lang.fill("toast.export_close_failed", &[("why", &e)]), true);
                 }
             }
             cx.notify();
@@ -4913,19 +5584,62 @@ impl Workspace {
         // The task row counts up, which is the only sign a long export is
         // alive at all.
         let label = match job.total {
-            Some(total) => format!("export {} of {total}", job.at),
-            None => format!("export {} row(s)", job.at),
+            Some(total) => self.lang.fill("task.export_of", &[("at", &job.at), ("total", &total)]),
+            None => self.lang.fill("task.export_n", &[("at", &job.at)]),
         };
         if let Some(t) = self.tasks.iter_mut().find(|t| t.id == job.task) {
             t.label = label;
         }
+        let task = job.task;
         self.exporting = Some(job);
         self.ask(
-            Pending::ExportPage,
+            Pending::ExportPage { task, from },
             "query.page",
             json!({ "call_id": call_id, "from": from, "n": PAGE }),
         );
         cx.notify();
+    }
+
+    /// End an export that cannot finish: its task says why, the half-written
+    /// file is removed (a file that LOOKS finished is the worst outcome), and
+    /// the call is let go if no tab is showing it any more.
+    fn abandon_export(&mut self, job: Exporting, why: &str) {
+        let path = job.writer.path().to_path_buf();
+        drop(job.writer);
+        let _ = std::fs::remove_file(&path);
+        self.finish_export_task(job.task, Some(why.to_string()));
+        self.toast(self.tr("export.abandoned").replace("{why}", why), true);
+        self.release_if_orphan(job.call_id);
+    }
+
+    /// Let go of a call that only an export was still reading. `let_go_of_call`
+    /// leaves a call alone while an export walks it; once the export is over,
+    /// a call whose tab was closed or run again has nobody left.
+    fn release_if_orphan(&mut self, call_id: u64) {
+        let shown = self.tabs.iter().any(|t| t.call_id == Some(call_id));
+        if !shown && self.engine.is_some() {
+            self.call_tasks.remove(&call_id);
+            self.ask(Pending::Ignore("release"), "query.release", json!({ "call_id": call_id }));
+        }
+    }
+
+    /// Ask again for the page the engine was not ready to give.
+    fn resume_export(&mut self) {
+        let Some(job) = self.exporting.as_mut() else { return };
+        if !job.resume {
+            return;
+        }
+        job.resume = false;
+        let (call_id, from, task) = (job.call_id, job.at, job.task);
+        self.ask(Pending::ExportPage { task, from }, "query.page", json!({ "call_id": call_id, "from": from, "n": PAGE }));
+    }
+
+    /// Stop the export from its row in the drawer.
+    fn stop_export(&mut self) {
+        if let Some(job) = self.exporting.take() {
+            let why = self.tr("export.stopped_by_you").to_string();
+            self.abandon_export(job, &why);
+        }
     }
 
     fn finish_export_task(&mut self, task: u64, error: Option<String>) {
@@ -4943,7 +5657,8 @@ impl Workspace {
             Some((c, asc)) if c == col => !asc,
             _ => true,
         };
-        crate::workspace::sort_rows(&mut tab.rows, col, ascending);
+        let kind = tab.columns.get(col).map(|c| c.kind.clone()).unwrap_or_default();
+        crate::workspace::sort_rows(&mut tab.rows, col, &kind, ascending);
         tab.sort = Some((col, ascending));
         tab.selected = None;
     }
@@ -4957,13 +5672,7 @@ impl Workspace {
         if tab.rows.is_empty() {
             return;
         }
-        let last = tab.rows.len() - 1;
-        let now = tab.selected.unwrap_or(0) as isize;
-        tab.selected = Some(match by {
-            isize::MAX => last,
-            isize::MIN => 0,
-            d => (now + d).clamp(0, last as isize) as usize,
-        });
+        tab.selected = crate::workspace::step_row(tab.selected, by, tab.rows.len());
         // A detail panel that is open follows the cursor — it is showing "the
         // row", not "that row".
         if tab.detail.is_some() {
@@ -4993,7 +5702,7 @@ impl Workspace {
         let meta = self.meta(&driver).cloned();
         let id = self.next_tab;
         self.next_tab += 1;
-        let tab = Tab::new(id, conn, driver, "Draft".to_string(), meta.as_ref());
+        let tab = Tab::new(id, conn, driver, self.tr("tab.draft").to_string(), meta.as_ref());
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
         let hint = meta.as_ref().map(|m| m.hint.clone()).unwrap_or_default();
@@ -5012,7 +5721,7 @@ impl Workspace {
     /// worth looking at.
     fn open_diagram(&mut self, conn: &str, cx: &mut Context<Self>) {
         let Some(live) = self.live(conn) else {
-            self.toast(format!("{conn} is not connected"), true);
+            self.toast(self.lang.fill("toast.not_connected", &[("name", &conn)]), true);
             return;
         };
         // Every TABLE in the tree, at any depth: a schema's tables are under
@@ -5141,7 +5850,7 @@ impl Workspace {
             "script.run",
             json!({ "conn": conn, "body": body, "lang": lang }),
         );
-        self.status = "running a script\u{2026}".into();
+        self.status = self.tr("status.running_script").to_string();
         cx.notify();
     }
 
@@ -5199,6 +5908,43 @@ impl Workspace {
         }
     }
 
+    /// Whether the tab in front is showing `r`'s information.
+    fn showing(&self, r: Rail) -> bool {
+        let Some(tool) = self.tabs.get(self.active).and_then(|t| t.tool) else { return false };
+        match r {
+            Rail::Instance => tool == crate::workspace::Tool::Instance,
+            Rail::History | Rail::Audit | Rail::Tasks => {
+                tool == crate::workspace::Tool::Activity && self.activity_sub == r
+            }
+            _ => false,
+        }
+    }
+
+    /// Bring the activity or the instance tab forward, opening it if it is not
+    /// open. ONE of each: two activity tabs would be the same list twice.
+    fn open_tool(&mut self, r: Rail, cx: &mut Context<Self>) {
+        use crate::workspace::Tool;
+        let tool = if r == Rail::Instance { Tool::Instance } else { Tool::Activity };
+        if tool == Tool::Activity {
+            self.activity_sub = r;
+        }
+        let at = match self.tabs.iter().position(|t| t.tool == Some(tool)) {
+            Some(at) => at,
+            None => {
+                let id = self.next_tab;
+                self.next_tab += 1;
+                let mut tab = Tab::new(id, String::new(), String::new(), String::new(), None);
+                tab.tool = Some(tool);
+                self.tabs.push(tab);
+                self.tabs.len() - 1
+            }
+        };
+        self.active = at;
+        let id = self.tabs[at].id;
+        crate::workspace::mru_touch(&mut self.mru, id);
+        cx.notify();
+    }
+
     fn go_rail(&mut self, rail: Rail, cx: &mut Context<Self>) {
         // The SCRIPTS are the store's and change behind this window's back —
         // the Neovim client saves them too. Asked for when the panel is opened
@@ -5208,13 +5954,29 @@ impl Workspace {
             let conn = self.target_conn().unwrap_or_default();
             self.ask(Pending::ScriptNames, "store.scripts.list", json!({ "conn": conn }));
         }
-        self.rail = rail;
-        self.panel_hidden = false;
-        if rail == Rail::Audit && self.audit.is_empty() {
+        // The INFORMATION is a tab, not the panel: see `Tab::tool`.
+        if matches!(rail, Rail::Instance | Rail::History | Rail::Audit | Rail::Tasks) {
+            self.open_tool(rail, cx);
+        } else {
+            self.rail = rail;
+            self.panel_hidden = false;
+        }
+        // History and Audit are ASKED FOR on every opening, not only while
+        // empty: once filled they never changed again, and the run a person
+        // had just made was missing from the list they opened to find it.
+        if rail == Rail::History {
+            self.ask(Pending::History, "store.history.list", json!({ "limit": 200 }));
+        }
+        if rail == Rail::Audit {
             self.ask(Pending::Audit, "store.audit.list", json!({ "limit": 300 }));
         }
         if rail == Rail::Tasks {
             self.log_unread = 0;
+        }
+        // Opening the panel is the request. Closing it is why nothing asks
+        // again.
+        if rail == Rail::Instance {
+            self.ask_metrics();
         }
         self.remember();
         cx.notify();
@@ -5259,7 +6021,7 @@ impl Workspace {
         for s in &self.saved {
             let live = self.live(&s.name).is_some();
             out.push(PaletteItem {
-                label: format!("{} {}", if live { "Go to" } else { "Connect" }, s.name),
+                label: self.lang.fill(if live { "palette.go_to" } else { "palette.connect" }, &[("name", &s.name)]),
                 hint: s.driver.clone(),
                 act: PaletteAct::Connect(s.name.clone()),
             });
@@ -5267,7 +6029,7 @@ impl Workspace {
         for c in &self.conns {
             for q in &c.queries {
                 out.push(PaletteItem {
-                    label: format!("Query: {}", q.name),
+                    label: self.lang.fill("palette.query", &[("name", &q.name)]),
                     hint: c.name.clone(),
                     act: PaletteAct::SavedQuery {
                         conn: c.name.clone(),
@@ -5277,13 +6039,13 @@ impl Workspace {
                 });
             }
             for n in &c.nodes {
-                Self::palette_nodes(&c.name, n, None, &mut out);
+                Self::palette_nodes(self.lang, &c.name, n, None, &mut out);
             }
         }
         for h in self.history.iter().take(40) {
             let one: String = h.statement.replace('\n', " ").chars().take(60).collect();
             out.push(PaletteItem {
-                label: format!("History: {one}"),
+                label: self.lang.fill("palette.history", &[("what", &one)]),
                 hint: h.conn.clone().unwrap_or_default(),
                 act: PaletteAct::HistoryItem {
                     conn: h.conn.clone().unwrap_or_default(),
@@ -5293,7 +6055,7 @@ impl Workspace {
         }
         for (i, tb) in self.tabs.iter().enumerate() {
             out.push(PaletteItem {
-                label: format!("Tab: {}", tb.title),
+                label: self.lang.fill("palette.tab", &[("title", &tb.title)]),
                 hint: format!("{} · {}", tb.conn_name, i + 1),
                 act: PaletteAct::GoTab(tb.id),
             });
@@ -5301,7 +6063,7 @@ impl Workspace {
         for v in [ResultView::Tree, ResultView::Table, ResultView::Json, ResultView::Chart] {
             out.push(PaletteItem {
                 label: format!("{} {}", self.lang.tr("palette.view_as"), self.lang.tr(v.key())),
-                hint: "result".into(),
+                hint: self.lang.tr("palette.hint_result").into(),
                 act: PaletteAct::View(v),
             });
         }
@@ -5320,36 +6082,36 @@ impl Workspace {
             let hint = match r {
                 Rail::Audit => "ctrl-shift-a",
                 Rail::Tasks => "ctrl-shift-t",
-                _ => "panel",
+                _ => self.lang.tr("palette.hint_panel"),
             };
             out.push(PaletteItem {
-                label: format!("{} {}", self.lang.tr("panel.look_again").split(' ').next().unwrap_or("Show"), self.lang.tr(r.key())),
+                label: self.lang.fill("palette.show", &[("what", &self.lang.tr(r.key()))]),
                 hint: hint.into(),
                 act: PaletteAct::Rail(r),
             });
         }
-        out.push(PaletteItem { label: "Scroll the grid left".into(), hint: "shift-h".into(), act: PaletteAct::ScrollGrid(1.0) });
-        out.push(PaletteItem { label: "Scroll the grid right".into(), hint: "shift-l".into(), act: PaletteAct::ScrollGrid(-1.0) });
-        out.push(PaletteItem { label: "Run this tab".into(), hint: "r / f5".into(), act: PaletteAct::RunActive });
-        out.push(PaletteItem { label: "Copy this cell".into(), hint: "ctrl-c".into(), act: PaletteAct::CopyCell });
-        out.push(PaletteItem { label: "Copy this row".into(), hint: "ctrl-shift-c".into(), act: PaletteAct::CopyRow });
-        out.push(PaletteItem { label: "Copy the loaded rows".into(), hint: "y".into(), act: PaletteAct::CopyPage });
-        out.push(PaletteItem { label: "New tab".into(), hint: "ctrl-t".into(), act: PaletteAct::NewTab });
-        out.push(PaletteItem { label: "Close this tab".into(), hint: "ctrl-w".into(), act: PaletteAct::CloseTab });
-        out.push(PaletteItem { label: "The tab before this".into(), hint: "ctrl-tab".into(), act: PaletteAct::LastTab });
-        out.push(PaletteItem { label: "Hide the panel".into(), hint: "ctrl-shift-b".into(), act: PaletteAct::TogglePanel });
-        out.push(PaletteItem { label: "Settings".into(), hint: "ctrl-,".into(), act: PaletteAct::OpenSettings });
-        out.push(PaletteItem { label: "Next page of rows".into(), hint: "]".into(), act: PaletteAct::Page(1) });
-        out.push(PaletteItem { label: "Previous page of rows".into(), hint: "[".into(), act: PaletteAct::Page(-1) });
-        out.push(PaletteItem { label: "Export loaded rows".into(), hint: "ctrl-e".into(), act: PaletteAct::ToggleExport });
-        out.push(PaletteItem { label: "Save this query".into(), hint: "result".into(), act: PaletteAct::SaveQuery });
-        out.push(PaletteItem { label: "Toggle console".into(), hint: "window".into(), act: PaletteAct::ToggleConsole });
-        out.push(PaletteItem { label: "New connection".into(), hint: "ctrl-shift-n".into(), act: PaletteAct::NewConnection });
-        out.push(PaletteItem { label: "New tunnel profile".into(), hint: "window".into(), act: PaletteAct::NewProfile });
+        out.push(PaletteItem { label: self.lang.tr("palette.scroll_left").into(), hint: "shift-h".into(), act: PaletteAct::ScrollGrid(1.0) });
+        out.push(PaletteItem { label: self.lang.tr("palette.scroll_right").into(), hint: "shift-l".into(), act: PaletteAct::ScrollGrid(-1.0) });
+        out.push(PaletteItem { label: self.lang.tr("palette.run_tab").into(), hint: "r / f5".into(), act: PaletteAct::RunActive });
+        out.push(PaletteItem { label: self.lang.tr("palette.copy_cell").into(), hint: "ctrl-c".into(), act: PaletteAct::CopyCell });
+        out.push(PaletteItem { label: self.lang.tr("palette.copy_row").into(), hint: "ctrl-shift-c".into(), act: PaletteAct::CopyRow });
+        out.push(PaletteItem { label: self.lang.tr("palette.copy_page").into(), hint: "y".into(), act: PaletteAct::CopyPage });
+        out.push(PaletteItem { label: self.lang.tr("palette.new_tab").into(), hint: "ctrl-t".into(), act: PaletteAct::NewTab });
+        out.push(PaletteItem { label: self.lang.tr("palette.close_tab").into(), hint: "ctrl-w".into(), act: PaletteAct::CloseTab });
+        out.push(PaletteItem { label: self.lang.tr("palette.last_tab").into(), hint: "ctrl-tab".into(), act: PaletteAct::LastTab });
+        out.push(PaletteItem { label: self.lang.tr("palette.hide_panel").into(), hint: "ctrl-shift-b".into(), act: PaletteAct::TogglePanel });
+        out.push(PaletteItem { label: self.lang.tr("palette.settings").into(), hint: "ctrl-,".into(), act: PaletteAct::OpenSettings });
+        out.push(PaletteItem { label: self.lang.tr("palette.next_page").into(), hint: "]".into(), act: PaletteAct::Page(1) });
+        out.push(PaletteItem { label: self.lang.tr("palette.prev_page").into(), hint: "[".into(), act: PaletteAct::Page(-1) });
+        out.push(PaletteItem { label: self.lang.tr("palette.export").into(), hint: "ctrl-e".into(), act: PaletteAct::ToggleExport });
+        out.push(PaletteItem { label: self.lang.tr("palette.save_query").into(), hint: self.lang.tr("palette.hint_result").into(), act: PaletteAct::SaveQuery });
+        out.push(PaletteItem { label: self.lang.tr("palette.console").into(), hint: self.lang.tr("palette.hint_window").into(), act: PaletteAct::ToggleConsole });
+        out.push(PaletteItem { label: self.lang.tr("palette.new_conn").into(), hint: "ctrl-shift-n".into(), act: PaletteAct::NewConnection });
+        out.push(PaletteItem { label: self.lang.tr("palette.new_tunnel").into(), hint: self.lang.tr("palette.hint_window").into(), act: PaletteAct::NewProfile });
         for p in self.profiles.get("tunnel").into_iter().flatten() {
             out.push(PaletteItem {
-                label: format!("Edit tunnel: {}", p.name),
-                hint: "window".into(),
+                label: self.lang.fill("palette.edit_tunnel", &[("name", &p.name)]),
+                hint: self.lang.tr("palette.hint_window").into(),
                 act: PaletteAct::EditProfile(p.name.clone()),
             });
         }
@@ -5357,15 +6119,15 @@ impl Workspace {
         // the connection's name — the pencil in the list is easy to miss.
         for c in &self.saved {
             out.push(PaletteItem {
-                label: format!("Edit connection: {}", c.name),
-                hint: "window".into(),
+                label: self.lang.fill("palette.edit_conn", &[("name", &c.name)]),
+                hint: self.lang.tr("palette.hint_window").into(),
                 act: PaletteAct::EditConnection(c.name.clone()),
             });
         }
         out
     }
 
-    fn palette_nodes(conn: &str, node: &Node, schema: Option<&str>, out: &mut Vec<PaletteItem>) {
+    fn palette_nodes(lang: crate::i18n::Lang, conn: &str, node: &Node, schema: Option<&str>, out: &mut Vec<PaletteItem>) {
         let here = if node.kind == "schema" || node.kind == "database" {
             Some(node.name.as_str())
         } else {
@@ -5373,7 +6135,7 @@ impl Workspace {
         };
         if !matches!(node.kind.as_str(), "schema" | "database" | "folder" | "group") {
             out.push(PaletteItem {
-                label: format!("Open {}", node.name),
+                label: lang.fill("palette.open", &[("name", &node.name)]),
                 hint: format!("{conn} · {}", node.kind),
                 act: PaletteAct::Open {
                     conn: conn.to_string(),
@@ -5384,7 +6146,7 @@ impl Workspace {
             });
         }
         for c in &node.children {
-            Self::palette_nodes(conn, c, here, out);
+            Self::palette_nodes(lang, conn, c, here, out);
         }
     }
 
@@ -5409,20 +6171,11 @@ impl Workspace {
         self.palette_open = false;
         match act {
             PaletteAct::Rail(r) => {
-                self.rail = r;
-                // Asking for a panel by name is asking to SEE it: folded away,
-                // the row would have done nothing at all.
-                self.panel_hidden = false;
-                if r == Rail::Tasks {
-                    self.log_unread = 0;
-                }
-                if r == Rail::History && self.history.is_empty() {
-                    self.ask(Pending::History, "store.history.list", json!({ "limit": 200 }));
-                }
-                if r == Rail::Audit && self.audit.is_empty() {
-                    self.ask(Pending::Audit, "store.audit.list", json!({ "limit": 300 }));
-                }
-                self.remember();
+                // Asking for a panel by name is asking to SEE it — and the
+                // same path as the rail button and the key, so the three do
+                // not drift apart again (only one of them listed the scripts,
+                // only one asked for the metrics).
+                self.go_rail(r, cx);
             }
             PaletteAct::ScrollGrid(dir) => {
                 self.scroll_grid(dir * self.scale.col_w());
@@ -5435,14 +6188,25 @@ impl Workspace {
             PaletteAct::GoTab(id) => {
                 if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
                     self.active = i;
+                    // A tab reached by name is a tab visited: ctrl-tab goes
+                    // back to it like to any other.
+                    crate::workspace::mru_touch(&mut self.mru, id);
                     self.remember();
                 }
             }
             PaletteAct::Connect(name) => {
                 if let Some(i) = self.tabs.iter().position(|t| t.conn_name == name) {
                     self.active = i;
-                } else {
+                    crate::workspace::mru_touch(&mut self.mru, self.tabs[i].id);
+                } else if self.live(&name).is_none() {
+                    // Only a connection that is not ALREADY up. Connecting a
+                    // live one again opened a second session on the server
+                    // and orphaned the first one's id.
                     self.connect(&name);
+                } else {
+                    // Up, with no tab: a fresh tab on it is what "go to" can
+                    // mean.
+                    self.open_draft(&name, self.lang.tr("tab.draft"), "", cx);
                 }
             }
             PaletteAct::Open { conn, object, schema, kind } => {
@@ -5631,7 +6395,7 @@ impl Workspace {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         // How MANY, because what is copied is what is LOADED — the same honesty
         // the export row has about itself.
-        self.toast(format!("{n} loaded row(s) copied"), false);
+        self.toast(self.lang.fill("toast.rows_copied", &[("n", &n)]), false);
     }
 
     /// One row as tab-separated values.
@@ -5667,7 +6431,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if self.live(conn).is_none() {
-            self.toast(format!("{conn} is not connected"), true);
+            self.toast(self.lang.fill("toast.not_connected", &[("name", &conn)]), true);
             return;
         }
         self.run_statement_titled(conn, name, sql, false, cx);
@@ -5735,9 +6499,19 @@ impl Workspace {
         let Some(b) = self.board_mut(tab) else { return };
         let Some(t) = b.dash.tiles.get(tile) else { return };
         let start = (t.x, t.y, t.w, t.h);
+        let words = t.text.clone();
+        let changed = b.selected != Some(tile);
         b.selected = Some(tile);
         b.drag = Some(board::Drag { tile, mode, from: pos, start });
         self.dragging = Some(tab);
+        // The box under the board edits the SELECTED tile's words, so picking
+        // another tile has to fill it with that tile's. The field existed to
+        // carry them and nothing set it, so the box kept tile A's words and
+        // Save wrote them into tile B. Only on a change of tile: pressing the
+        // one already chosen to drag it must not throw away what is typed.
+        if changed {
+            self.pending_tile_text = Some(words);
+        }
     }
 
     /// Where the drag has got to. Called from the root on every mouse move,
@@ -5841,14 +6615,14 @@ impl Workspace {
     /// waiting since before this window started, and a queue that only appears
     /// after somebody thinks to look is a queue that holds things for days.
     fn poll_approvals(&mut self) {
-        if self.engine.is_none() || self.hello.as_ref().map_or(true, |h| h.proto < 12) {
+        if self.engine.is_none() || self.hello.as_ref().is_none_or(|h| h.proto < 12) {
             return;
         }
         let first = self.approvals_at.is_none();
-        let watching = self.rail == Rail::Audit && !self.panel_hidden;
+        let watching = self.showing(Rail::Audit);
         let due = self
             .approvals_at
-            .map_or(true, |at| watching && at.elapsed() >= Duration::from_secs(5));
+            .is_none_or(|at| watching && at.elapsed() >= Duration::from_secs(5));
         if !(first || due) {
             return;
         }
@@ -5878,7 +6652,7 @@ impl Workspace {
         let tab_id = tab.id;
         let Some(b) = tab.board.as_ref() else { return };
         let Some(every) = b.refresh_every else { return };
-        let due = b.refreshed_at.map_or(true, |at| at.elapsed() >= every);
+        let due = b.refreshed_at.is_none_or(|at| at.elapsed() >= every);
         if !due {
             return;
         }
@@ -5928,7 +6702,7 @@ impl Workspace {
             .unwrap_or_default();
         let id = self.next_tab;
         self.next_tab += 1;
-        let title = if name.is_empty() { "New dashboard".to_string() } else { name.to_string() };
+        let title = if name.is_empty() { self.tr("board.new_title").to_string() } else { name.to_string() };
         let mut tab = Tab::new(id, conn.to_string(), driver, title, self.meta_of(conn));
         let mut b = Board::new(name.to_string(), Dashboard::default(), None, board::COLUMNS);
         // A board with no name has never been saved, so there is nothing to
@@ -5962,6 +6736,47 @@ impl Workspace {
     /// engine runs each in its own task, so waiting for one before starting the
     /// next would make a board of six charts six times slower for no reason.
     fn run_board(&mut self, tab_id: u64) {
+        // Nothing to run ON: say so on the tiles, rather than leave the last
+        // run's spinners turning (and the refresh, which waits for them,
+        // stopped for good).
+        let conn_live = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .is_some_and(|t| t.board.is_some() && self.live(&t.conn_name).is_some());
+        if !conn_live {
+            let why = self.tr("toast.nothing_connected").to_string();
+            if let Some(b) = self.board_mut(tab_id) {
+                for p in b.panes.values_mut().filter(|p| p.state == RunState::Running) {
+                    p.state = RunState::Failed;
+                    p.error = Some(why.clone());
+                }
+            }
+            return;
+        }
+        // A NEW run: whatever the last one still has running is stopped (its
+        // ending is let go of by the state handler, which finds no tile
+        // showing it), and answers to the last run's executes are told apart
+        // by the generation.
+        let running: Vec<u64> = self
+            .board_calls
+            .iter()
+            .filter(|(_, (t, _))| *t == tab_id)
+            .map(|(c, _)| *c)
+            .collect();
+        for call_id in running {
+            self.ask(Pending::Ignore("cancel"), "query.cancel", json!({ "call_id": call_id }));
+        }
+        let gen = match self.board_mut(tab_id) {
+            Some(b) => {
+                b.gen += 1;
+                for p in b.panes.values_mut() {
+                    p.call_id = None;
+                }
+                b.gen
+            }
+            None => return,
+        };
         let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else { return };
         let Some(b) = tab.board.as_ref() else { return };
         let Some(conn_id) = self.live(&tab.conn_name).map(|l| l.conn_id) else { return };
@@ -5987,7 +6802,7 @@ impl Workspace {
                     i,
                     String::new(),
                     TimeFit::NotMarked,
-                    Some(format!("the saved chart '{}' is not on this connection", tile.chart)),
+                    Some(self.lang.fill("board.chart_missing", &[("chart", &tile.chart)])),
                 )),
             }
         }
@@ -6014,7 +6829,7 @@ impl Workspace {
                 continue;
             }
             self.ask(
-                Pending::BoardRun { tab: tab_id, tile },
+                Pending::BoardRun { tab: tab_id, tile, gen },
                 "query.execute",
                 json!({ "conn_id": conn_id, "statement": sql }),
             );
@@ -6077,7 +6892,7 @@ impl Workspace {
             "store.charts.list",
             json!({ "conn": conn2 }),
         );
-        self.toast(format!("saved chart: {name}"), false);
+        self.toast(self.lang.fill("toast.chart_saved", &[("name", &name)]), false);
     }
 
     // ── instance metrics ────────────────────────────────────────────────────
@@ -6091,6 +6906,10 @@ impl Workspace {
         let Some(conn_id) = self.live(&conn).map(|l| l.conn_id) else { return };
         self.inspecting = Some(name.to_string());
         self.inspect_error = None;
+        // The previous view's rows are not this view's: left in place they
+        // sat under the new chip until the answer came, or for ever if it
+        // never did.
+        self.inspected = None;
         self.ask(
             Pending::Inspect { name: name.to_string() },
             "instance.inspect",
@@ -6152,11 +6971,11 @@ impl Workspace {
             let mut card = div()
                 .flex()
                 .flex_col()
-                .gap(px(1.0))
+                .gap(px(2.0))
                 .px_2()
                 .py_1()
                 .border_b_1()
-                .border_color(t.divider());
+                .border_color(t.border_subtle());
             for (i, col) in columns.iter().enumerate() {
                 let v = row.get(i).map(crate::menu::cell_text).unwrap_or_default();
                 if v.is_empty() {
@@ -6195,7 +7014,7 @@ impl Workspace {
             let may = self
                 .inspect_acts
                 .as_ref()
-                .map_or(true, |a| a.iter().any(|k| *k == key));
+                .is_none_or(|a| a.contains(&key));
             if !act.is_empty() && !key.is_empty() && may {
                 let waiting = self.act_confirm.as_ref().filter(|(nm, k, _)| nm == name && *k == key);
                 match waiting {
@@ -6264,7 +7083,7 @@ impl Workspace {
         // is false for this driver and always will be, and that is a fact
         // about the driver in the same way "no indexes" is. The panel says it
         // quietly — see `reports_metrics`.
-        if !self.meta(&driver).map_or(false, |m| m.caps.metrics) {
+        if !self.meta(&driver).is_some_and(|m| m.caps.metrics) {
             self.metrics.clear();
             self.metrics_conn = Some(name);
             self.metrics_error = None;
@@ -6282,7 +7101,7 @@ impl Workspace {
     /// chose. Leaving the panel stops it, because this is the only place it is
     /// called from and it checks.
     fn poll_metrics(&mut self) {
-        if self.rail != Rail::Instance || self.metrics_inflight || self.conns.is_empty() {
+        if !self.showing(Rail::Instance) || self.metrics_inflight || self.conns.is_empty() {
             return;
         }
         // The panel being open is the request. A session restored WITH it open
@@ -6293,7 +7112,7 @@ impl Workspace {
             return;
         }
         let Some(every) = self.metrics_every else { return };
-        let due = self.metrics_at.map_or(true, |t| t.elapsed() >= every);
+        let due = self.metrics_at.is_none_or(|t| t.elapsed() >= every);
         if due {
             self.ask_metrics();
         }
@@ -6312,10 +7131,11 @@ impl Workspace {
 
         // Read the typed values back before rendering, or the statement lags a
         // keystroke behind what is on the screen.
-        for i in 0..self.tabs[idx].builder.conds.len() {
-            if let Some(input) = self.inputs.get(&(tab_id, format!("b:{i}"))) {
+        let ids: Vec<u64> = self.tabs[idx].builder.conds.iter().map(|c| c.id).collect();
+        for id in ids {
+            if let Some(input) = self.inputs.get(&(tab_id, format!("b:{id}"))) {
                 let v = input.read(cx).text().to_string();
-                if let Some(c) = self.tabs[idx].builder.conds.get_mut(i) {
+                if let Some(c) = self.tabs[idx].builder.cond_mut(id) {
                     c.value = v;
                 }
             }
@@ -6334,8 +7154,11 @@ impl Workspace {
         );
         self.tabs[idx].sql = sql.clone();
         self.tabs[idx].rendered = sql.clone();
-        if let Some(input) = self.inputs.get(&(tab_id, String::new())) {
-            input.update(cx, |i, cx| i.set_text(sql, cx));
+        // INTO THE EDITOR. This wrote to `inputs[(tab, "")]`, the single-line
+        // box the statement lived in before it had an editor of its own — a
+        // box nothing creates any more, so the builder changed nothing at all.
+        if let Some(ed) = self.editors.get(&tab_id).cloned() {
+            ed.update(cx, |e, cx| e.set_text(&sql, cx));
         }
     }
 
@@ -6347,27 +7170,11 @@ impl Workspace {
             .first()
             .map(|c| c.name.clone())
             .unwrap_or_default();
-        let i = self.tabs[idx].builder.conds.len();
-        self.tabs[idx].builder.conds.push(Cond { col: first, op: 0, value: String::new() });
+        let id = self.tabs[idx].builder.add(first);
         let colors = input_colors(&self.theme);
         let input = cx.new(|cx| TextInput::new(cx, self.lang.tr("ph.value"), colors));
-        self.inputs.insert((tab_id, format!("b:{i}")), input);
+        self.inputs.insert((tab_id, format!("b:{id}")), input);
         self.sync_builder(tab_id, cx);
-    }
-
-    /// Step a condition to the next column. A list of the object's columns is
-    /// all there is to choose from — a free-text column name would be a place to
-    /// mistype one and find out at run time.
-    fn cycle_cond_column(&mut self, tab_id: u64, i: usize) {
-        let Some(idx) = self.tabs.iter().position(|x| x.id == tab_id) else { return };
-        let names: Vec<String> = self.tabs[idx].meta_columns.iter().map(|c| c.name.clone()).collect();
-        if names.is_empty() {
-            return;
-        }
-        if let Some(c) = self.tabs[idx].builder.conds.get_mut(i) {
-            let at = names.iter().position(|n| *n == c.col).map_or(0, |p| (p + 1) % names.len());
-            c.col = names[at].clone();
-        }
     }
 
     /// none \u{2192} first column ascending \u{2192} descending \u{2192} next column \u{2026}
@@ -6405,9 +7212,9 @@ impl Workspace {
     ) {
         let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else { return };
         let tab = &self.tabs[idx];
-        if !self.meta(&tab.driver).map_or(false, |m| m.caps.edit) {
+        if !self.meta(&tab.driver).is_some_and(|m| m.caps.edit) {
             self.toast(
-                format!("the {} driver does not edit rows", tab.driver),
+                self.lang.fill("toast.no_edit", &[("driver", &tab.driver)]),
                 true,
             );
             return;
@@ -6417,12 +7224,18 @@ impl Workspace {
             Err(why) => {
                 // The refusal IS the message. Not a disabled button with no
                 // explanation, which teaches nothing.
-                self.toast(why, true);
+                let (id, undescribed) = (tab.id, tab.meta_columns.is_empty());
+                self.toast(self.lang.say(&why), true);
+                // Undescribed is a state that passes: ask again, so the next
+                // press works rather than failing the same way forever.
+                if undescribed {
+                    self.describe_tab(id);
+                }
                 return;
             }
         };
         let Some(conn_id) = self.live(&tab.conn_name).map(|l| l.conn_id) else {
-            self.toast(format!("{} is not connected", tab.conn_name), true);
+            self.toast(self.lang.fill("toast.not_connected", &[("name", &tab.conn_name)]), true);
             return;
         };
         let Some((name, schema)) = tab.object.clone() else { return };
@@ -6434,7 +7247,7 @@ impl Workspace {
             "delete": delete,
         });
         self.ask(
-            Pending::RowPlan { tab: tab_id, row, key, set, delete, insert: false },
+            Pending::RowPlan { tab: tab_id, key, set, delete, insert: false },
             "row.write",
             params,
         );
@@ -6451,8 +7264,8 @@ impl Workspace {
     fn propose_insert(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else { return };
         let tab = &self.tabs[idx];
-        if !self.meta(&tab.driver).map_or(false, |m| m.caps.edit) {
-            self.toast(format!("the {} driver does not edit rows", tab.driver), true);
+        if !self.meta(&tab.driver).is_some_and(|m| m.caps.edit) {
+            self.toast(self.lang.fill("toast.no_edit", &[("driver", &tab.driver)]), true);
             return;
         }
         let Some((name, schema)) = tab.object.clone() else {
@@ -6460,11 +7273,35 @@ impl Workspace {
             return;
         };
         let Some(conn_id) = self.live(&tab.conn_name).map(|l| l.conn_id) else {
-            self.toast(format!("{} is not connected", tab.conn_name), true);
+            self.toast(self.lang.fill("toast.not_connected", &[("name", &tab.conn_name)]), true);
             return;
         };
-        let cols: Vec<String> = tab.meta_columns.iter().map(|c| c.name.clone()).collect();
         let mut set: Vec<(String, Value)> = Vec::new();
+        if let Some((_, ed)) = self.insert_doc.as_ref().filter(|(id, _)| *id == tab_id) {
+            // JSON THAT DOES NOT PARSE IS NOT SENT, and the text stays as typed.
+            let typed = ed.read(cx).text();
+            let parsed: Value = match serde_json::from_str(&typed) {
+                Ok(v) => v,
+                Err(why) => {
+                    self.toast(format!("{}: {why}", self.tr("json.bad")), true);
+                    return;
+                }
+            };
+            let Value::Object(fields) = parsed else {
+                self.toast(self.tr("json.not_object").to_string(), true);
+                return;
+            };
+            // A field left at null is a field not written: the form is seeded
+            // with every field the collection is known to have, at null, so
+            // that what can be filled is in front of somebody — and the ones
+            // they did not touch must not land as a column of nulls.
+            set = fields.into_iter().filter(|(_, v)| !v.is_null()).collect();
+        }
+        let cols: Vec<String> = if self.insert_doc.as_ref().is_some_and(|(id, _)| *id == tab_id) {
+            Vec::new()
+        } else {
+            tab.meta_columns.iter().map(|c| c.name.clone()).collect()
+        };
         for c in cols {
             let Some(input) = self.inputs.get(&(tab_id, format!("new-{c}"))) else { continue };
             let typed = input.read(cx).text().to_string();
@@ -6483,7 +7320,6 @@ impl Workspace {
         self.ask(
             Pending::RowPlan {
                 tab: tab_id,
-                row: 0,
                 key: Vec::new(),
                 set: set.clone(),
                 delete: false,
@@ -6507,13 +7343,17 @@ impl Workspace {
     /// did not ask for are exactly the ones somebody needs a box for.
     fn begin_insert(&mut self, tab_id: u64, cx: &mut Context<Self>) {
         let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else { return };
-        if !self.meta(&self.tabs[idx].driver).map_or(false, |m| m.caps.edit) {
+        if !self.meta(&self.tabs[idx].driver).is_some_and(|m| m.caps.edit) {
             let d = self.tabs[idx].driver.clone();
-            self.toast(format!("the {d} driver does not edit rows"), true);
+            self.toast(self.lang.fill("toast.no_edit", &[("driver", &d)]), true);
             return;
         }
         if self.tabs[idx].object.is_none() {
             self.toast(self.tr("toast.not_an_object").to_string(), true);
+            return;
+        }
+        if self.insert_as_document(&self.tabs[idx]) {
+            self.begin_insert_doc(idx, cx);
             return;
         }
         if self.tabs[idx].meta_columns.is_empty() {
@@ -6547,8 +7387,99 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Ask the engine again what this tab's object is: its columns and key.
+    fn describe_tab(&mut self, tab_id: u64) {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else { return };
+        let Some((name, schema)) = tab.object.clone() else { return };
+        let Some(conn_id) = self.live(&tab.conn_name).map(|l| l.conn_id) else { return };
+        self.ask(
+            Pending::Columns { tab: tab_id },
+            "schema.columns",
+            json!({ "conn_id": conn_id, "object": { "name": name, "schema": schema } }),
+        );
+    }
+
+    /// Is a new record here a whole DOCUMENT rather than a row of boxes?
+    ///
+    /// Where statements are not SQL the object is a collection of documents:
+    /// its fields are whatever the documents seen so far had, nested values
+    /// do not fit in a one-line box, and an EMPTY collection has no fields at
+    /// all — which left it with no way to add its first document.
+    fn insert_as_document(&self, tab: &Tab) -> bool {
+        self.meta(&tab.driver).is_some_and(|m| !m.caps.sql)
+    }
+
+    /// Open the new-document editor, seeded with the known fields at null.
+    fn begin_insert_doc(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let tab_id = self.tabs[idx].id;
+        let pad = " ".repeat(self.json_indent as usize);
+        let mut seed = serde_json::Map::new();
+        for c in &self.tabs[idx].meta_columns {
+            // The key the store fills in itself is left to it.
+            if c.name == "_id" {
+                continue;
+            }
+            // A dotted name is a nested field seen by the sampler; the top
+            // of it is what a new document is written with.
+            let top = c.name.split('.').next().unwrap_or(&c.name).to_string();
+            seed.entry(top).or_insert(Value::Null);
+        }
+        let text = if seed.is_empty() {
+            format!("{{\n{pad}\n}}")
+        } else {
+            let mut buf = Vec::new();
+            let fmt = serde_json::ser::PrettyFormatter::with_indent(pad.as_bytes());
+            let mut ser = serde_json::Serializer::with_formatter(&mut buf, fmt);
+            match serde::Serialize::serialize(&Value::Object(seed), &mut ser) {
+                Ok(()) => String::from_utf8(buf).unwrap_or_else(|_| "{}".into()),
+                Err(_) => "{}".into(),
+            }
+        };
+        let colors = input_colors(&self.theme);
+        let (theme, scale, font) = (self.theme.clone(), self.scale, self.font_family.clone());
+        let ed = cx.new(|cx| {
+            crate::editor_el::Editor::new(
+                &text,
+                crate::editor_el::Flavour::Json,
+                colors,
+                theme,
+                scale,
+                font,
+                cx,
+            )
+        });
+        cx.subscribe(&ed, move |this, _, ev: &crate::editor_el::EditorEvent, cx| {
+            match ev {
+                crate::editor_el::EditorEvent::Run
+                | crate::editor_el::EditorEvent::RunNewTab => {
+                    this.propose_insert(tab_id, cx);
+                    cx.notify();
+                }
+                crate::editor_el::EditorEvent::Escaped => {
+                    this.leave_insert(tab_id, cx);
+                }
+                _ => {}
+            }
+        })
+        .detach();
+        // One editor at a time — see `begin_insert`.
+        self.cell_editor = None;
+        self.doc_editor = None;
+        self.doc_whole = false;
+        self.insert_doc = Some((tab_id, ed));
+        if let Some(tb) = self.tabs.get_mut(idx) {
+            tb.editing = None;
+            tb.editing_doc = None;
+            tb.inserting = true;
+        }
+        cx.notify();
+    }
+
     /// Close the new-row form, and throw away what was typed in it.
     fn leave_insert(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if self.insert_doc.as_ref().is_some_and(|(id, _)| *id == tab_id) {
+            self.insert_doc = None;
+        }
         let cols: Vec<String> = self
             .tabs
             .iter()
@@ -6617,7 +7548,7 @@ impl Workspace {
             .tabs
             .iter()
             .find(|t| t.id == tab_id)
-            .map_or(false, |t| t.selected == Some(row));
+            .is_some_and(|t| t.selected == Some(row));
         // The CELL cursor goes where the click did, whichever of the two
         // things the click turns out to mean: `ctrl-c` after a click must copy
         // the cell that was clicked.
@@ -6638,17 +7569,21 @@ impl Workspace {
         if !column_editable(&self.tabs[idx], col) {
             let why = match self.tabs[idx].columns.get(col) {
                 Some(c) if self.tabs[idx].meta_columns.iter().any(|m| m.name == c.name) => {
-                    format!("{} is part of the key — changing it would move the row", c.name)
+                    self.lang.fill("edit.key_column", &[("col", &c.name)])
                 }
-                Some(c) => format!("{} is not a column of the table, so there is nothing to write it to", c.name),
-                None => "no such column".into(),
+                Some(c) => self.lang.fill("edit.not_a_column", &[("col", &c.name)]),
+                None => self.tr("edit.no_such_column").to_string(),
             };
             self.status = why;
             cx.notify();
             return;
         }
         if let Err(why) = row_key(&self.tabs[idx], row) {
-            self.toast(why, true);
+            self.toast(self.lang.say(&why), true);
+            // Undescribed is a state that passes — see `propose_write`.
+            if self.tabs[idx].meta_columns.is_empty() {
+                self.describe_tab(tab_id);
+            }
             return;
         }
         let now = self.tabs[idx]
@@ -6753,13 +7688,17 @@ impl Workspace {
     /// set, and sends it as one write.
     fn begin_doc_edit(&mut self, tab_id: u64, row: usize, whole: bool, cx: &mut Context<Self>) {
         let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else { return };
-        if !self.meta(&self.tabs[idx].driver).map_or(false, |m| m.caps.edit) {
+        if !self.meta(&self.tabs[idx].driver).is_some_and(|m| m.caps.edit) {
             let d = self.tabs[idx].driver.clone();
-            self.toast(format!("the {d} driver does not edit rows"), true);
+            self.toast(self.lang.fill("toast.no_edit", &[("driver", &d)]), true);
             return;
         }
         if let Err(why) = row_key(&self.tabs[idx], row) {
-            self.toast(why, true);
+            self.toast(self.lang.say(&why), true);
+            // Undescribed is a state that passes — see `propose_write`.
+            if self.tabs[idx].meta_columns.is_empty() {
+                self.describe_tab(tab_id);
+            }
             return;
         }
         let colors = input_colors(&self.theme);
@@ -6958,7 +7897,7 @@ impl Workspace {
         });
         let Some((sql, conn, driver)) = found else { return };
         self.ask(
-            Pending::Ignore("history"),
+            Pending::HistoryRecorded,
             "store.history.record",
             json!({
                 "conn": conn, "driver": driver, "statement": sql,
@@ -6990,6 +7929,50 @@ impl Workspace {
         } else {
             self.call_tasks.remove(&call_id);
             self.ask(Pending::Ignore("release"), "query.release", json!({ "call_id": call_id }));
+        }
+    }
+
+    /// Forget every id the dead engine handed out.
+    ///
+    /// Request ids and call ids both start again at 1 in a new engine. Kept,
+    /// they were not merely stale but WRONG: a board's old call 1 took the new
+    /// engine's call 1 away from the tab that ran it, an old pending request 3
+    /// had the reply to a new request 3 routed to it, a finished tab still
+    /// holding call 5 paged, exported or released whichever new tab got 5, and
+    /// an export or a multi-statement run that was in flight stayed "busy" for
+    /// the rest of the session.
+    fn forget_engine_calls(&mut self) {
+        self.pending.clear();
+        self.calls.clear();
+        self.call_tasks.clear();
+        self.board_calls.clear();
+        self.sample_calls.clear();
+        self.metrics_inflight = false;
+        self.multi = None;
+        self.multi_advance = None;
+        let gone = self.tr("engine.exited").to_string();
+        if let Some(job) = self.exporting.take() {
+            self.abandon_export(job, &gone);
+        }
+        for (_, tab) in std::mem::take(&mut self.script_runs) {
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                if let Some(sc) = t.script.as_mut() {
+                    sc.run_id = None;
+                }
+            }
+        }
+        for tab in self.tabs.iter_mut() {
+            tab.call_id = None;
+            tab.run_task = None;
+            if let Some(b) = tab.board.as_mut() {
+                for p in b.panes.values_mut() {
+                    p.call_id = None;
+                    if p.state == RunState::Running {
+                        p.state = RunState::Failed;
+                        p.error = Some(gone.clone());
+                    }
+                }
+            }
         }
     }
 
@@ -7026,10 +8009,10 @@ impl Workspace {
                 // tunnel window left open through one kept the old palette
                 // entirely — not just its fields.
                 let th = self.theme.clone();
-                if let Some(h) = self.form_window.clone() {
+                if let Some(h) = self.form_window {
                     let _ = h.update(cx, |f, _, cx| f.set_theme(th.clone(), cx));
                 }
-                if let Some(h) = self.profile_window.clone() {
+                if let Some(h) = self.profile_window {
                     let _ = h.update(cx, |f, _, cx| f.set_theme(th.clone(), cx));
                 }
                 // The SETTINGS window is pushed from `pump`, not from here.
@@ -7051,14 +8034,14 @@ impl Workspace {
                     ed.update(cx, |e, cx| e.set_colors(co, th, cx));
                 }
                 self.remember();
-                self.toast(format!("theme: {name}"), false);
+                self.toast(self.lang.fill("toast.theme", &[("name", &name)]), false);
                 cx.notify();
             }
             // A theme file that will not parse says WHICH file and why, rather
             // than leaving the old one up with no explanation.
             Err(e) => {
+                // `toast` files it in the log as well.
                 self.toast(format!("{name}: {e}"), true);
-                self.log_push("error", format!("{name}: {e}"));
             }
         }
     }
@@ -7099,7 +8082,7 @@ impl Workspace {
             "access.test",
             json!({ "profile": profile }),
         );
-        self.status = format!("testing {profile}\u{2026}");
+        self.status = self.lang.fill("status.testing", &[("name", &profile)]);
     }
 
     /// Store a sign-in as a reusable profile.
@@ -7120,7 +8103,7 @@ impl Workspace {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Import".into()),
+            prompt: Some(self.tr("ui.import")),
         });
         cx.spawn(async move |this, cx| {
             // A cancelled dialog is not an error, and neither is a dialog the
@@ -7180,6 +8163,7 @@ impl Workspace {
     /// picked a menu item is a schema change nobody reviewed — with the
     /// difference that the holes are filled in by somebody who can see them
     /// rather than left as `<type>` for them to find.
+    #[allow(clippy::too_many_arguments)] // what the menu item names, field by field
     fn open_ddl(
         &mut self,
         conn: &str,
@@ -7213,13 +8197,15 @@ impl Workspace {
                     .replace("{index}", &index_name)
             })
             .collect();
-        let mut rows: std::collections::BTreeMap<usize, Vec<Vec<bool>>> = Default::default();
+        let mut rows: std::collections::BTreeMap<usize, Vec<(u64, Vec<bool>)>> = Default::default();
+        let mut next_row = 0u64;
         for (i, a) in spec.asks.iter().enumerate() {
             if let lode_proto::AskKind::Rows { row } = &a.kind {
                 // ONE row to start with. A group that starts empty is a form
                 // with nothing in it and a `+` nobody has noticed yet.
-                rows.insert(i, vec![vec![false; row.asks.len()]]);
-                self.ddl_row_inputs(i, 0, row, cx);
+                next_row += 1;
+                rows.insert(i, vec![(next_row, vec![false; row.asks.len()])]);
+                self.ddl_row_inputs(i, next_row, row, cx);
                 continue;
             }
             let input = cx.new(|cx| {
@@ -7239,16 +8225,17 @@ impl Workspace {
             asks: spec.asks.clone(),
             flags: spec.asks.iter().map(|_| false).collect(),
             rows,
+            next_row,
         });
         cx.notify();
     }
 
     /// The boxes of ONE row of a repeating group.
     ///
-    /// Keyed by ask, row and field, so a row added at the bottom cannot take
-    /// over the boxes of the row above it — which is what keying by position
-    /// alone would do the moment a row in the middle is removed.
-    fn ddl_row_inputs(&mut self, ask: usize, row_ix: usize, row: &lode_proto::DdlRow, cx: &mut Context<Self>) {
+    /// Keyed by ask, row ID and field, so a row added at the bottom cannot take
+    /// over the boxes of the row above it, and removing a row in the middle
+    /// does not hand its boxes to the row below.
+    fn ddl_row_inputs(&mut self, ask: usize, row_id: u64, row: &lode_proto::DdlRow, cx: &mut Context<Self>) {
         for f in &row.asks {
             let suggest = f.suggest.clone();
             let input = cx.new(|cx| {
@@ -7257,7 +8244,7 @@ impl Workspace {
                 x
             });
             self.inputs
-                .insert((0, format!("ddl-{ask}-{row_ix}-{}", f.key)), input);
+                .insert((0, format!("ddl-{ask}-{row_id}-{}", f.key)), input);
         }
     }
 
@@ -7288,7 +8275,6 @@ impl Workspace {
                     let rows = form.rows.get(&i).cloned().unwrap_or_default();
                     let filled: Vec<Vec<(String, String)>> = rows
                         .iter()
-                        .enumerate()
                         .map(|(r, flags)| {
                             row.asks
                                 .iter()
@@ -7365,14 +8351,23 @@ impl Workspace {
         // that already exists for a statement waiting to be read: the same
         // promise either way, which is that nothing runs unread.
         let structured = meta.is_structured();
-        // INTO THE ACTIVE TAB, or a new one when there is nothing to put it
-        // in: a statement written into a tab that is showing a result replaces
-        // what was being read, which is somebody's place in a page of rows.
-        let target = self
-            .tabs
-            .get(self.active)
-            .filter(|t| t.conn_name == conn && t.board.is_none() && t.script.is_none())
-            .map(|t| t.id);
+        // INTO THE ACTIVE TAB when it is a draft with nothing to lose
+        // (`Tab::pristine`), or a new one. Without the check a schema change
+        // wrote over whatever was being typed, and into a DIAGRAM tab — which
+        // has no editor — it went nowhere and was simply gone.
+        let target = self.tabs.get(self.active).and_then(|t| {
+            if t.conn_name != conn {
+                return None;
+            }
+            let typed = match self.editors.get(&t.id) {
+                Some(ed) => ed.read(cx).text(),
+                // No editor: only a structured driver's tab, whose card is
+                // where the statement goes, can take it.
+                None if structured => String::new(),
+                None => return None,
+            };
+            t.pristine(&typed).then_some(t.id)
+        });
         match target {
             Some(id) => {
                 if structured {
@@ -7386,11 +8381,12 @@ impl Workspace {
                     }
                     if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
                         t.sql = stmt.clone();
+                        t.rendered = stmt.clone();
                     }
                 }
             }
             None => {
-                let title = crate::workspace::draft_title(&stmt);
+                let title = crate::workspace::draft_title_or(&stmt, self.lang.tr("tab.draft"));
                 let Some(live) = self.live(conn) else { return };
                 let driver = live.driver.clone();
                 let meta = self.meta(&driver).cloned();
@@ -7420,12 +8416,23 @@ impl Workspace {
     /// is a setting nobody believes they have changed. gpui's bindings are
     /// replaced wholesale, which is why everything is bound again rather than
     /// one line being patched.
+    /// Every changed key back to its default, at once.
+    pub fn reset_key_overrides(&mut self, cx: &mut Context<Self>) {
+        self.key_over.clear();
+        self.remember();
+        self.write_session();
+        let over = self.key_over.clone();
+        bind_all_keys(cx, &over);
+        self.poke_settings(cx);
+        cx.notify();
+    }
+
     pub fn set_key_override(&mut self, action: &str, keystroke: &str, cx: &mut Context<Self>) {
         let want = keystroke.trim().to_string();
         if want.is_empty() {
             self.key_over.remove(action);
         } else if !crate::app::valid_keystroke(&want) {
-            self.toast(format!("{want:?} is not a keystroke"), true);
+            self.toast(self.lang.fill("keys.not_a_key", &[("key", &want)]), true);
             return;
         } else {
             // WHO ELSE has it. Two actions on one key is a key that does
@@ -7437,9 +8444,13 @@ impl Workspace {
                     *name != action
                         && self.key_over.get(*name).map(String::as_str).unwrap_or(default) == want
                 })
-                .map(|(_, label, _, _)| *label);
+                .map(|(_, _, name, _)| keymap_label(self.lang, name));
             if let Some(other) = clash {
-                self.toast(format!("{want} is already {other}"), true);
+                self.toast(self.lang.fill("keys.taken", &[("key", &want), ("other", &other)]), true);
+                return;
+            }
+            if FIXED_KEYS.contains(&want.as_str()) {
+                self.toast(self.tr("keys.fixed").replace("{key}", &want), true);
                 return;
             }
             self.key_over.insert(action.to_string(), want);
@@ -7450,7 +8461,7 @@ impl Workspace {
         // and then lost in a crash is a key somebody changed twice.
         self.write_session();
         let over = self.key_over.clone();
-        bind_changeable(cx, &over);
+        bind_all_keys(cx, &over);
         self.poke_settings(cx);
         cx.notify();
     }
@@ -7519,7 +8530,7 @@ impl Workspace {
         let before = self.themes.len();
         self.themes = theme::discover();
         let now = self.themes.len();
-        self.toast(format!("{now} theme(s) found, was {before}"), false);
+        self.toast(self.lang.fill("toast.themes_found", &[("now", &now), ("before", &before)]), false);
         self.poke_settings(cx);
         cx.notify();
     }
@@ -7595,7 +8606,7 @@ impl Workspace {
         // The SEPARATE WINDOWS too. A connection window left open through a
         // language change kept its English labels, which reads as a half-done
         // translation rather than as a window nobody told.
-        if let Some(h) = self.form_window.clone() {
+        if let Some(h) = self.form_window {
             let _ = h.update(cx, |f, _, cx| f.set_lang(lang, cx));
         }
         self.remember();
@@ -7738,7 +8749,7 @@ impl Workspace {
         let facts = self.facts();
         let (wallet, said) = (self.wallet.clone(), self.wallet_said.take());
         let theme = self.theme.clone();
-        if let Some(h) = self.settings_window.clone() {
+        if let Some(h) = self.settings_window {
             let _ = h.update(cx, |w, _, cx| {
                 w.set_theme(theme, cx);
                 w.set_scale(ms, cx);
@@ -7765,16 +8776,6 @@ impl Workspace {
             let text = self.lang.tr(key);
             field.update(cx, |i, cx| i.set_placeholder(text, cx));
         }
-    }
-
-    /// Every text field in the window, so a theme change reaches all of them.
-    /// How many live fields there are, for the diagnostic.
-    ///
-    /// A number instead of a description: the list below is kept by hand, and
-    /// the one time a field was left out of it that field wore the old palette
-    /// on a light theme while everything around it changed.
-    pub fn input_count(&self) -> usize {
-        self.all_inputs().len()
     }
 
     /// Every live field, so a theme change reaches all of them.
@@ -7834,6 +8835,31 @@ impl Workspace {
     ///
     /// Down when it is, right when it is not — which is the one convention
     /// every tree in the world shares, so it needs no label.
+    /// The width of the box a tree row's arrow sits in — `caret`'s box.
+    fn caret_w(&self) -> f32 {
+        (f32::from(self.scale.icon_beside(self.scale.small())) * 1.25).round()
+    }
+
+    /// The arrow of a row that folds, or an EMPTY box of the same width for a
+    /// row that does not — so a leaf's icon stands exactly where its folding
+    /// neighbour's icon does.
+    fn fold_box(&self, open: Option<bool>) -> gpui::Div {
+        match open {
+            Some(o) => self.caret(o),
+            None => div().w(px(self.caret_w())).flex_none(),
+        }
+    }
+
+    /// Where a tree row at `depth` starts. ONE step for every kind of row —
+    /// a connection, a fold, a leaf, a schema node — and the step is exactly
+    /// an arrow and the gap after it, so a child's arrow stands under its
+    /// parent's icon. Each kind used to work its own indent out, with its own
+    /// arrow in its own font, and the levels did not line up.
+    fn tree_pad(&self, depth: usize) -> f32 {
+        let ms = self.scale;
+        ms.gutter() + depth as f32 * (self.caret_w() + ms.icon_gap())
+    }
+
     fn caret(&self, open: bool) -> gpui::Div {
         self.icon_at(
             if open { "\u{f0d7}" } else { "\u{f0da}" },
@@ -7859,40 +8885,13 @@ impl Workspace {
             .w(px(box_w))
             .h(px(box_w))
             .line_height(px(box_w))
+            // Air after the mark, whatever gap the row itself has: an icon
+            // set hard against its word read as part of the word.
+            .mr(px(self.scale.icon_gap()))
             .font_family(self.icon_family.clone())
             .text_size(size)
             .text_color(colour)
-            .child(self.ic(glyph))
-    }
-
-    /// A "copy this" control.
-    ///
-    /// GPUI has no selectable text, so a value somebody can SEE and cannot TAKE
-    /// is half useless — and taking a piece of JSON and putting it somewhere
-    /// else is most of what the JSON view is for. Until there is selection,
-    /// this is the way out.
-    fn copy_el(
-        &self,
-        id: String,
-        what: String,
-        label: &'static str,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let (t, ms) = (self.t(), self.scale);
-        div()
-            .id(SharedString::from(id))
-            .flex_none()
-            .px_1()
-            .cursor_pointer()
-            .hover(|d| d.bg(t.hover_mark()))
-            .text_size(ms.tiny())
-            .text_color(t.accent())
-            .child(label)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(what.clone()));
-                this.toast(this.tr("toast.copied").to_string(), false);
-                cx.notify();
-            }))
+            .child(div().relative().top(px(self.scale.icon_nudge(text))).child(self.ic(glyph)))
     }
 
     /// A row ACTION: the pencil that edits, the cross that closes.
@@ -7912,9 +8911,38 @@ impl Workspace {
     /// row that carries three of these carries them on every row, so what is
     /// spent on them is spent down the whole view.
     ///
-    /// `occlude`, every one of them: the row underneath opens and closes the
-    /// record, and without it the click passed through and the actions were
-    /// three more places to toggle it.
+    /// Built on `widgets::action`, every one of them: the row underneath opens
+    /// and closes the record, and without the block the click passed through
+    /// and the actions were three more places to toggle it.
+    /// A button with an ICON before its words (or an icon and nothing else).
+    ///
+    /// The glyph used to be glued into the label — `"\u{f021} now"` — which
+    /// drew it in the TEXT font at the text's small size: a dot beside the
+    /// word where an arrow was meant. Here it is drawn as every other icon is,
+    /// in the icon font, in its own square, in the button's ink.
+    fn btn_icon(
+        &self,
+        id: impl Into<SharedString>,
+        glyph: &'static str,
+        label: impl Into<SharedString>,
+        kind: Btn,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (t, ms) = (self.t(), self.scale);
+        let ink = match kind {
+            Btn::Link => t.accent(),
+            Btn::Danger => t.error(),
+            Btn::Quiet => t.muted(),
+            Btn::Primary => t.on(t.accent()),
+            Btn::Secondary => t.fg(),
+        };
+        let label = label.into();
+        let words = (!label.is_empty()).then(|| div().child(label));
+        crate::widgets::btn_bare(t, ms, id, kind)
+            .gap(px(ms.icon_gap()))
+            .child(self.icon_inline(glyph, ink))
+            .children(words)
+    }
+
     fn row_action(
         &self,
         id: String,
@@ -7923,14 +8951,30 @@ impl Workspace {
         colour: Rgba,
         click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     ) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(SharedString::from(id))
-            .flex_none()
-            .cursor_pointer()
-            .occlude()
+        // A BUTTON, each: its own square with a hairline, a step apart from
+        // its neighbour and from the text before it. Three bare glyphs at the
+        // end of a line read as more of the line — as punctuation — and were
+        // small enough to miss.
+        let (t, ms) = (self.t(), self.scale);
+        let side = ms.control_h() - 4.0;
+        crate::widgets::action(SharedString::from(id))
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(side))
+            .h(px(side))
+            // No margin of its own: the row it sits in sets one gap for all
+            // of them, and a margin on top of that gap was twelve pixels
+            // between three buttons that belong together.
+            .border_1()
+            .border_color(t.border_subtle())
             .tooltip(self.tip(key, None))
-            .hover(|d| d.bg(self.t().hover_mark()))
-            .child(self.action_tight(glyph, colour))
+            .hover(|d| d.bg(t.hover_mark()).border_color(t.border_strong()))
+            .font_family(self.icon_family.clone())
+            .text_size(ms.action())
+            .line_height(px(side))
+            .text_color(colour)
+            .child(div().relative().top(px(ms.icon_nudge(ms.body()))).child(self.ic(glyph)))
             .on_click(click)
     }
 
@@ -7974,7 +9018,27 @@ impl Workspace {
             .font_family(self.icon_family.clone())
             .text_size(ms.icon_beside(ms.action()))
             .text_color(colour)
-            .child(self.ic(glyph))
+            .child(div().relative().top(px(ms.icon_nudge(ms.body()))).child(self.ic(glyph)))
+    }
+
+    /// The cross that closes a TAB: a small mark in a target that stays the
+    /// size of a finger. Drawn at the row-action size it was as big as the
+    /// driver icon beside the title, and the two competed.
+    fn close_mark(&self, colour: Rgba) -> gpui::Div {
+        let ms = self.scale;
+        let box_w = ms.action_box() * 0.8;
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_none()
+            .w(px(box_w))
+            .h(px(box_w))
+            .line_height(px(box_w))
+            .font_family(self.icon_family.clone())
+            .text_size(ms.small())
+            .text_color(colour)
+            .child(div().relative().top(px(ms.icon_nudge(ms.body()))).child(self.ic("\u{f00d}")))
     }
 
     fn action_el(&self, glyph: &'static str, colour: Rgba) -> gpui::Div {
@@ -7990,7 +9054,7 @@ impl Workspace {
             .font_family(self.icon_family.clone())
             .text_size(ms.icon_beside(ms.action()))
             .text_color(colour)
-            .child(self.ic(glyph))
+            .child(div().relative().top(px(ms.icon_nudge(ms.body()))).child(self.ic(glyph)))
     }
 
     /// An icon in a fixed square, centred both ways.
@@ -8059,18 +9123,6 @@ impl Workspace {
     /// A label in the muted ink, which is most of the chrome.
     fn small(&self, text: impl Into<SharedString>, colour: Rgba) -> impl IntoElement {
         div().text_size(self.scale.small()).text_color(colour).child(text.into())
-    }
-
-    /// The scrolling part of a panel: everything above it (a heading, a search
-    /// box, a reload link) stays put, and the rows move under it.
-    ///
-    /// `min_h_0` is the half that is easy to leave out: without it a flex child
-    /// refuses to shrink below its content, so a long list pushes the heading
-    /// and the search box off the top instead of scrolling beneath them.
-    /// A panel body that does NOT scroll, for the case where something inside
-    /// it does instead.
-    fn panel_column(&self, id: &'static str) -> gpui::Stateful<gpui::Div> {
-        div().id(id).flex().flex_col().flex_1().min_h_0().w_full().overflow_hidden()
     }
 
     fn panel_list(&self, id: &'static str) -> crate::widgets::Scroll {
@@ -8228,7 +9280,7 @@ impl Workspace {
             .py_1()
             .bg(t.header_bg())
             .border_t_1()
-            .border_color(t.border())
+            .border_color(t.border_subtle())
             .text_size(self.scale.tiny())
             .text_color(t.header_fg())
             .child(SharedString::from(text.to_uppercase()))
@@ -8249,7 +9301,7 @@ impl Workspace {
             .h_full()
             .bg(t.status())
             .border_r_1()
-            .border_color(t.border())
+            .border_color(t.border_subtle())
             .py_2()
             // Spaced, so six of them read as six BUTTONS. Touching vertically,
             // they read as one column of marks.
@@ -8258,18 +9310,45 @@ impl Workspace {
         // panel shows; settings is not a view onto data, and putting it in the
         // same column says it is. It goes to the bottom, after a gap and a
         // rule, and it opens a window rather than taking the panel over.
-        for mode in [
-            Rail::Connections,
-            Rail::Instance,
-            Rail::History,
-            Rail::Audit,
-            Rail::Tasks,
-            Rail::Scripts,
-        ] {
-            let on = self.rail == mode;
+        // FOUR: the history, the audit and the tasks are one ACTIVITY — three
+        // lists of what happened, which were three buttons that each opened a
+        // column too narrow for any of them. Instance and activity open a tab;
+        // the other two are what the panel shows.
+        let running = self.tasks.iter().filter(|t| t.elapsed.is_none()).count();
+        for mode in [Rail::Connections, Rail::Instance, Rail::History, Rail::Scripts] {
+            let tool_mode = matches!(mode, Rail::Instance | Rail::History);
+            let on = if tool_mode {
+                let want = if mode == Rail::Instance {
+                    crate::workspace::Tool::Instance
+                } else {
+                    crate::workspace::Tool::Activity
+                };
+                self.tabs.get(self.active).and_then(|t| t.tool) == Some(want)
+            } else {
+                self.rail == mode && !self.panel_hidden
+            };
+            let key = if mode == Rail::History { "rail.activity" } else { mode.key() };
+            // HOW MANY ARE RUNNING, on the activity button: a task in a tab
+            // nobody is looking at is otherwise a task nobody knows is there.
+            let badge = (mode == Rail::History && running > 0).then(|| {
+                div()
+                    .absolute()
+                    .top(px(ms.row_pad()))
+                    .right(px(ms.row_pad()))
+                    .min_w(px(ms.base()))
+                    .px(px(2.0))
+                    .flex()
+                    .justify_center()
+                    .bg(t.accent())
+                    .text_color(t.base())
+                    .text_size(ms.tiny())
+                    .line_height(px(ms.base()))
+                    .child(SharedString::from(running.to_string()))
+            });
             col = col.child(
                 div()
                     .id(SharedString::from(mode.label()))
+                    .relative()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -8281,8 +9360,8 @@ impl Workspace {
                     // which is most of them. The bar is now three pixels and
                     // full height, because at two on a narrow rail neither mark
                     // could be read.
-                    .when(on, |d| d.bg(t.selected_mark()).border_l_3().border_color(t.accent()))
-                    .when(!on, |d| d.border_l_3().border_color(t.status()))
+                    .when(on, |d| d.bg(t.selected_mark()))
+                    .map(|d| crate::widgets::edge(d, t, on))
                     // The buttons touch, so the hover has to be what says where
                     // one ends: it fills exactly one button's height.
                     .hover(|d| d.bg(t.hover_mark()))
@@ -8290,11 +9369,18 @@ impl Workspace {
                     // The name of the panel, from the same catalogue key its own
                     // heading uses — a rail of glyphs is otherwise learned only
                     // by pressing all six.
-                    .tooltip(self.tip(mode.key(), None))
-                    // In a box of its own, centred both ways, so the six glyphs
+                    .tooltip(self.tip(key, None))
+                    // In a box of its own, centred both ways, so the glyphs
                     // come out the same optical size whatever the font draws.
                     .child(self.icon_el(mode.glyph(), if on { t.accent() } else { t.muted() }))
+                    .children(badge)
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if tool_mode {
+                            // The activity opens on the part it was last on.
+                            let r = if mode == Rail::History { this.activity_sub } else { mode };
+                            this.go_rail(r, cx);
+                            return;
+                        }
                         // The SAME button again folds the panel away. A rail
                         // where every button only ever opens something gives no
                         // way to get the room back except a keystroke somebody
@@ -8305,26 +9391,7 @@ impl Workspace {
                             cx.notify();
                             return;
                         }
-                        this.panel_hidden = false;
-                        this.rail = mode;
-                        // The log is read here, so the count beside the task
-                        // total goes back to nothing.
-                        if mode == Rail::Tasks {
-                            this.log_unread = 0;
-                        }
-                        if mode == Rail::History && this.history.is_empty() {
-                            this.ask(Pending::History, "store.history.list", json!({ "limit": 200 }));
-                        }
-                        if mode == Rail::Audit && this.audit.is_empty() {
-                            this.ask(Pending::Audit, "store.audit.list", json!({ "limit": 300 }));
-                        }
-                        // Opening the panel is the request. Closing it is why
-                        // nothing asks again.
-                        if mode == Rail::Instance {
-                            this.ask_metrics();
-                        }
-                        this.remember();
-                        cx.notify();
+                        this.go_rail(mode, cx);
                     })),
             );
         }
@@ -8339,7 +9406,7 @@ impl Workspace {
                 .w_full()
                 .h(px(1.0))
                 .flex_none()
-                .bg(t.border()),
+                .bg(t.border_subtle()),
         );
         col.child(
             div()
@@ -8350,8 +9417,7 @@ impl Workspace {
                 .w_full()
                 .h(px(ms.rail_h()))
                 .flex_none()
-                .border_l_3()
-                .border_color(t.status())
+                .map(|d| crate::widgets::edge(d, t, false))
                 .hover(|d| d.bg(t.hover_mark()))
                 .cursor_pointer()
                 .tooltip(self.tip("rail.settings", None))
@@ -8362,101 +9428,30 @@ impl Workspace {
         )
     }
 
-    fn panel_el(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// How wide a line is in an information tab: the tab's width, less its
+    /// padding. Derived the way `canvas_w` is, for the same reason.
+    fn info_line_w(&self) -> f32 {
+        (self.canvas_w - 32.0).max(self.scale.line_w())
+    }
+
+    /// The INFORMATION — instance, history, audit, tasks — drawn for a tab.
+    ///
+    /// The same lists the narrow panel used to hold, at the tab's width: what
+    /// they say has not changed, only the room they have to say it in.
+    fn info_body(&self, mode: Rail, cx: &mut Context<Self>) -> gpui::Div {
         let t = self.t();
         let ms = self.scale;
         let mut panel = div()
             .flex()
             .flex_col()
-            .w(px(ms.panel_w()))
-            .flex_none()
-            .h_full()
-            // Nothing in a panel may paint outside its column. Set HERE rather
-            // than on each row, so it holds for the panels not written yet: a
-            // long path or a long statement leaking over the result area is a
-            // bug per panel if the rule lives in the rows, and impossible if it
-            // lives in the container.
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .overflow_hidden()
-            // The leading for everything in here, set ONCE on the container
-            // rather than per row. A line box the size of the text leaves
-            // nothing below the baseline, and the tails of `p`, `y` and `д` are
-            // drawn below it — which is why they were meeting the bottom edge
-            // and being cut. Inherited, so a row written later cannot forget.
-            .line_height(ms.line_h())
-            .bg(t.panel())
-            .border_r_1()
-            .border_color(t.border());
-
-        match self.rail {
-            Rail::Scripts => {
-                panel = panel.child(self.section(self.lang.tr("rail.scripts")));
-                panel = panel.child(
-                    div().px_2().py_1().child(
-                        btn(t, ms, "script-new", self.lang.tr("script.new"), Btn::Secondary)
-                            .on_click(cx.listener(|this, _, _, cx| this.new_script_tab(cx))),
-                    ),
-                );
-                if self.scripts.is_empty() {
-                    // Two DIFFERENT lines: the empty state says what is
-                    // missing and then what to do about it, and passing one
-                    // key twice printed "No saved scripts yet." under itself.
-                    return panel.child(self.empty_state("script.none", "script.none_hint"));
-                }
-                // A LIST OF ITS OWN, which scrolls: a connection with thirty
-                // scripts is thirty rows, and rows added straight to the panel
-                // are squeezed by `h_full` + `overflow_hidden` with no scroll
-                // to save them.
-                let mut list = self.panel_list("scripts-list");
-                for sc in self.scripts.clone() {
-                    let name = sc.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                    let conn = sc.get("conn").and_then(Value::as_str).unwrap_or("").to_string();
-                    let lang = sc.get("lang").and_then(Value::as_str).unwrap_or("bash").to_string();
-                    let body = sc.get("body").and_then(Value::as_str).unwrap_or("").to_string();
-                    // WHOSE it is. A global script shows up in every
-                    // connection's list, and opening one without knowing that
-                    // is how somebody edits the shared copy by accident.
-                    let whose = if conn.is_empty() {
-                        self.lang.tr("script.global").to_string()
-                    } else {
-                        conn.clone()
-                    };
-                    let open = (name.clone(), lang.clone(), conn.clone(), body.clone());
-                    list = list.child(
-                        div()
-                            .id(SharedString::from(format!("sc-{conn}-{name}")))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_2()
-                            .py(px(1.0))
-                            .cursor_pointer()
-                            .hover(|d| d.bg(t.hover_mark()))
-                            .child(self.icon_inline("\u{f120}", t.muted()))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(ms.small())
-                                    .child(SharedString::from(name.clone())),
-                            )
-                            .child(self.small(format!("{lang} \u{b7} {whose}"), t.muted()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let (n, l, c, b) = open.clone();
-                                this.open_script_tab(n, l, c, b, cx);
-                            })),
-                    );
-                }
-                // RETURNS ITS OWN LIST. Without this the match falls through
-                // and the connections panel is drawn underneath — which is
-                // exactly what `--check-panels` was written to catch after
-                // Settings did the same thing, and what it then failed to
-                // catch here because it prints a sentence somebody has to
-                // compare by eye.
-                return panel.child(list);
-            }
+            .line_height(ms.line_h());
+        match mode {
             Rail::Instance => {
-                let who = self.metrics_conn.clone().unwrap_or_else(|| "nothing connected".into());
+                let who = self.metrics_conn.clone().unwrap_or_else(|| self.tr("toast.nothing_connected").to_string());
                 panel = panel.child(self.section(&format!("{} \u{2014} {who}", self.tr("ui.instance"))));
 
                 // How often, said plainly and chosen explicitly. "off" is the
@@ -8465,14 +9460,14 @@ impl Workspace {
                 let mut rate = div().flex().items_center().gap_1().px_2().py_1();
                 rate = rate.child(self.small(self.tr("ui.read_every"), t.muted()));
                 for (label, every) in [
-                    ("off", None),
-                    ("2s", Some(Duration::from_secs(2))),
-                    ("10s", Some(Duration::from_secs(10))),
-                    ("60s", Some(Duration::from_secs(60))),
+                    (self.tr("metrics.off"), None),
+                    ("2s".into(), Some(Duration::from_secs(2))),
+                    ("10s".into(), Some(Duration::from_secs(10))),
+                    ("60s".into(), Some(Duration::from_secs(60))),
                 ] {
                     let on = self.metrics_every == every;
                     rate = rate.child(
-                        chip(t, ms, format!("rate-{label}"), label, on)
+                        chip(t, ms, format!("rate-{}", every.map_or(0, |d| d.as_secs())), label, on)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.metrics_every = every;
                                 cx.notify();
@@ -8480,7 +9475,7 @@ impl Workspace {
                     );
                 }
                 rate = rate.child(
-                    btn(t, ms, "metrics-now", "\u{f021} now", Btn::Link)
+                    self.btn_icon("metrics-now", "\u{f021}", self.tr("metrics.now"), Btn::Link)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.ask_metrics();
                             cx.notify();
@@ -8490,7 +9485,7 @@ impl Workspace {
 
                 if let Some(at) = self.metrics_at {
                     panel = panel.child(div().px_2().child(self.small(
-                        format!("read {} ago", fmt_duration(at.elapsed())),
+                        self.lang.fill("metrics.read_ago", &[("when", &fmt_duration(at.elapsed()))]),
                         t.muted(),
                     )));
                 }
@@ -8587,7 +9582,7 @@ impl Workspace {
                             .gap_2()
                             .justify_between()
                             .px_2()
-                            .py(px(1.0))
+                            .py(px(ms.row_pad()))
                             // The NAME gives way first: a server that answers
                             // with a long path or a long version string is
                             // answering with the part worth reading.
@@ -8599,7 +9594,7 @@ impl Workspace {
             }
             Rail::History => {
                 panel = panel.child(
-                    btn(t, ms, "history-reload", format!("{}  {}", "\u{f021}", self.lang.tr("panel.reload_history")), Btn::Link)
+                    self.btn_icon("history-reload", "\u{f021}", self.tr("panel.reload_history"), Btn::Link)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.ask(Pending::History, "store.history.list", json!({ "limit": 200 }));
                             cx.notify();
@@ -8615,13 +9610,13 @@ impl Workspace {
                             || fuzzy_score(&h.statement, &needle).is_some()
                             || h.conn
                                 .as_deref()
-                                .map_or(false, |c| fuzzy_score(c, &needle).is_some())
+                                .is_some_and(|c| fuzzy_score(c, &needle).is_some())
                     })
                     .collect();
                 panel = panel.child(self.section(&if needle.is_empty() {
-                    format!("History ({})", self.history.len())
+                    self.lang.fill("panel.history_n", &[("n", &self.history.len())])
                 } else {
-                    format!("History ({} of {})", shown.len(), self.history.len())
+                    self.lang.fill("panel.history_of", &[("n", &shown.len()), ("total", &self.history.len())])
                 }));
                 if shown.is_empty() {
                     if self.history.is_empty() {
@@ -8632,68 +9627,51 @@ impl Workspace {
                         t.muted(),
                     )));
                 }
+                let cols = self.hist_cols();
+                let widths = self.act_widths(&cols);
+                panel = panel.child(self.act_head(&cols, &widths));
                 let mut list = self.panel_list("history-list");
+                let now = crate::workspace::now_secs();
+                let off = crate::workspace::local_offset();
                 for h in shown.into_iter().take(300) {
-                    let failed = h.state.as_deref() == Some("failed");
+                    let (word, colour) = self.hist_state(h.state.as_deref());
                     let conn = h.conn.clone().unwrap_or_default();
-                    let stmt = h.statement.clone();
-                    // One line, with the newlines flattened. The ellipsis comes
-                    // from the layout, not from a character count: 70 characters
-                    // of a wide font is wider than the panel.
-                    let one: String = stmt.replace('\n', " ");
+                    let cells = vec![
+                        (h.ts.map(|ts| crate::workspace::clock(ts, now, off)).unwrap_or_else(|| "\u{2014}".into()), t.muted()),
+                        (if conn.is_empty() { "\u{2014}".into() } else { conn.clone() }, t.fg()),
+                        (h.statement.replace('\n', " "), t.fg()),
+                        (h.ms.map(|m| format!("{m} ms")).unwrap_or_else(|| "\u{2014}".into()), t.muted()),
+                        (h.rows.map(|r| r.to_string()).unwrap_or_else(|| "\u{2014}".into()), t.muted()),
+                        (word, colour),
+                    ];
+                    let id = h.id;
+                    let picked = self.hist_pick == Some(id);
                     list = list.child(
-                        div()
-                            .id(SharedString::from(format!("hist-{}", h.id)))
-                            .flex()
-                            .flex_col()
-                            .w_full()
-                            .overflow_hidden()
-                            .px_2()
-                            .py(px(2.0))
-                            .cursor_pointer()
-                            .hover(|d| d.bg(t.hover_mark()))
-                            .child(self.line_tip(
-                                one,
-                                ms.small(),
-                                if failed { t.error() } else { t.fg() },
-                                ms.line_w(),
-                                format!("hist-s-{}", h.id),
-                            ))
-                            .child(self.line(
-                                format!(
-                                    "{} · {} ms{}",
-                                    if conn.is_empty() { "—".into() } else { conn.clone() },
-                                    h.ms.unwrap_or(0),
-                                    h.rows.map(|r| format!(" · {r} row(s)")).unwrap_or_default()
-                                ),
-                                ms.small(),
-                                t.muted(),
-                                ms.line_w(),
-                            ))
-                            // One click LOADS it; two RUN it. A single click
-                            // used to run, so a history of writes meant a
-                            // click in a list repeated a write.
+                        self.act_row(format!("hist-{id}"), &cols, &widths, cells, picked)
+                            // One click CHOOSES it, and the whole of it is read
+                            // below; two open it in a tab. Running it again is a
+                            // button below, never a click in a list — a history
+                            // of writes is a list of things not to repeat by
+                            // accident.
                             .on_click(cx.listener({
-                                let (c, s) = (conn.clone(), stmt.clone());
+                                let (c, st) = (conn.clone(), h.statement.clone());
                                 move |this, ev: &gpui::ClickEvent, _, cx| {
-                                    let title = crate::workspace::draft_title(&s);
-                                    this.open_sql(&c, &title, &s, cx);
+                                    this.hist_pick = Some(id);
                                     if ev.click_count() >= 2 {
-                                        if let Some(tb) = this.tabs.get(this.active) {
-                                            let id = tb.id;
-                                            this.run_tab(id, cx);
-                                        }
+                                        let title = crate::workspace::draft_title_or(&st, this.lang.tr("tab.draft"));
+                                        this.open_sql(&c, &title, &st, cx);
                                     }
                                     cx.notify();
                                 }
                             })),
                     );
                 }
-                return panel.child(list);
+                let detail = self.hist_detail(cx);
+                return panel.child(list).child(detail);
             }
             Rail::Audit => {
                 panel = panel.child(
-                    btn(t, ms, "audit-reload", format!("{}  {}", "\u{f021}", self.lang.tr("panel.reload_audit")), Btn::Link)
+                    self.btn_icon("audit-reload", "\u{f021}", self.tr("panel.reload_audit"), Btn::Link)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.ask(Pending::Audit, "store.audit.list", json!({ "limit": 300 }));
                             cx.notify();
@@ -8709,15 +9687,15 @@ impl Workspace {
                             || fuzzy_score(&a.statement, &needle).is_some()
                             || fuzzy_score(&a.outcome, &needle).is_some()
                             || fuzzy_score(&a.path, &needle).is_some()
-                            || a.conn.as_deref().map_or(false, |c| fuzzy_score(c, &needle).is_some())
-                            || a.reason.as_deref().map_or(false, |r| fuzzy_score(r, &needle).is_some())
+                            || a.conn.as_deref().is_some_and(|c| fuzzy_score(c, &needle).is_some())
+                            || a.reason.as_deref().is_some_and(|r| fuzzy_score(r, &needle).is_some())
                     })
                     .collect();
                 let stopped = shown.iter().filter(|a| a.stopped()).count();
                 panel = panel.child(self.section(&if needle.is_empty() {
-                    format!("Audit ({}, {} stopped)", self.audit.len(), stopped)
+                    self.lang.fill("panel.audit_n", &[("n", &self.audit.len()), ("stopped", &stopped)])
                 } else {
-                    format!("Audit ({} of {})", shown.len(), self.audit.len())
+                    self.lang.fill("panel.audit_of", &[("n", &shown.len()), ("total", &self.audit.len())])
                 }));
                 // WAITING FOR AN ANSWER, above the log. The audit panel is
                 // where "what was stopped" is read, and an approval is the
@@ -8735,7 +9713,7 @@ impl Workspace {
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_string();
-                        let who = a.get("asker").and_then(Value::as_str).unwrap_or("an agent");
+                        let who = a.get("asker").and_then(Value::as_str).unwrap_or(self.lang.tr("audit.an_agent"));
                         let conn = a.get("conn").and_then(Value::as_str).unwrap_or("");
                         let why = a.get("reason").and_then(Value::as_str).unwrap_or("");
                         panel = panel.child(
@@ -8803,9 +9781,9 @@ impl Workspace {
                 if self.audit_mode != "full" {
                     panel = panel.child(div().px_2().child(self.small(
                         if self.audit_mode == "shape" {
-                            "this engine keeps only the SHAPE of a statement (LODE_AUDIT_STATEMENTS=shape)"
+                            self.tr("audit.keeps_shape")
                         } else {
-                            "this engine keeps no statement text (LODE_AUDIT_STATEMENTS=off)"
+                            self.tr("audit.keeps_nothing")
                         },
                         t.warning(),
                     )));
@@ -8819,111 +9797,45 @@ impl Workspace {
                         t.muted(),
                     )));
                 }
+                let cols = self.audit_cols();
+                let widths = self.act_widths(&cols);
+                panel = panel.child(self.act_head(&cols, &widths));
                 let mut list = self.panel_list("audit-list");
+                let now = crate::workspace::now_secs();
+                let off = crate::workspace::local_offset();
                 for a in shown.into_iter().take(400) {
                     // Three outcomes, three colours, and `applied` is the quiet
                     // one: the rows worth finding are the ones that were stopped.
                     let colour = match a.outcome.as_str() {
                         "refused" => t.warning(),
                         "failed" => t.error(),
-                        "cancelled" => t.muted(),
-                        "connected" | "disconnected" => t.muted(),
-                        _ => t.fg(),
+                        "cancelled" | "connected" | "disconnected" => t.muted(),
+                        _ => t.success(),
                     };
-                    let open = self.audit_open == Some(a.id);
+                    let what = if a.statement.is_empty() {
+                        self.lang.fill("audit.not_kept", &[("path", &a.path)])
+                    } else {
+                        a.statement.replace('\n', " ")
+                    };
+                    let cells = vec![
+                        (a.ts.map(|ts| crate::workspace::clock(ts, now, off)).unwrap_or_else(|| "\u{2014}".into()), t.muted()),
+                        (a.conn.clone().unwrap_or_else(|| "\u{2014}".into()), t.fg()),
+                        (what, if a.statement.is_empty() { t.muted() } else { t.fg() }),
+                        (a.path.clone(), t.muted()),
+                        (a.affected.map(|n| n.to_string()).unwrap_or_else(|| "\u{2014}".into()), t.muted()),
+                        (self.outcome_word(&a.outcome), colour),
+                    ];
                     let id = a.id;
-                    // The record's LINES, as data — and the box's height from
-                    // the count of them. It used to be two lines drawn into a
-                    // box whose height was left to be inferred, and the
-                    // inference came out at one: records overlapped, descenders
-                    // were cut, and a hovered second line lay over its
-                    // neighbour. `audit_parts` is tested, so the shape of this
-                    // is checkable without a screen.
-                    let parts = crate::workspace::audit_parts(&a, open);
-                    let line_h = f32::from(ms.line_h());
-                    let mut row = div()
-                        .id(SharedString::from(format!("aud-{}", a.id)))
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .flex_none()
-                        .px_2()
-                        .py(px(2.0))
-                        // Space BETWEEN records, so thirty of them read as
-                        // thirty things rather than as one block.
-                        .mb(px(2.0))
-                        .cursor_pointer()
-                        .hover(|d| d.bg(t.hover_mark()));
-                    // A closed record is exactly its lines; an open one is free
-                    // to grow, because a wrapped reason is as tall as it needs.
-                    if !open {
-                        row = row.h(px(crate::workspace::audit_row_h(&parts, line_h, 2.0)));
-                    }
-                    for p in parts {
-                        if p.wraps {
-                            // The one place text WRAPS instead of being cut: a
-                            // refusal shortened to fit is a refusal that has
-                            // stopped explaining itself.
-                            row = row.child(
-                                div()
-                                    .w(px(ms.line_w()))
-                                    .flex_none()
-                                    .px_1()
-                                    .text_size(ms.small())
-                                    .text_color(colour)
-                                    .child(SharedString::from(p.text)),
-                            );
-                            continue;
-                        }
-                        match p.outcome {
-                            // The first line: a fixed outcome column so every
-                            // statement starts at the same edge, since a list
-                            // scanned for what was STOPPED is scanned down one.
-                            Some(outcome) => {
-                                row = row.child(
-                                    div()
-                                        .flex()
-                                        .flex_none()
-                                        .h(px(line_h))
-                                        .w(px(ms.line_w()))
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .w(px(ms.outcome_w()))
-                                                .flex_none()
-                                                .whitespace_nowrap()
-                                                .text_size(ms.tiny())
-                                                .text_color(colour)
-                                                .child(SharedString::from(outcome)),
-                                        )
-                                        .child(self.line_tip(
-                                            p.text,
-                                            ms.small(),
-                                            t.fg(),
-                                            ms.line_w() - ms.outcome_w() - 8.0,
-                                            format!("aud-s-{}", a.id),
-                                        )),
-                                );
-                            }
-                            None => {
-                                row = row.child(
-                                    div().flex_none().h(px(line_h)).child(self.line_tip(
-                                        p.text,
-                                        ms.small(),
-                                        t.muted(),
-                                        ms.line_w(),
-                                        format!("aud-m-{}", a.id),
-                                    )),
-                                );
-                            }
-                        }
-                    }
-                    list = list.child(row.on_click(cx.listener(move |this, _, _, cx| {
-                        this.audit_open = if this.audit_open == Some(id) { None } else { Some(id) };
-                        cx.notify();
-                    })));
+                    list = list.child(
+                        self.act_row(format!("aud-{id}"), &cols, &widths, cells, self.audit_open == Some(id))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.audit_open = Some(id);
+                                cx.notify();
+                            })),
+                    );
                 }
-                return panel.child(list);
+                let detail = self.audit_detail(cx);
+                return panel.child(list).child(detail);
             }
             Rail::Tasks => {
                 panel = panel
@@ -8945,81 +9857,71 @@ impl Workspace {
                 if self.tasks.is_empty() && self.log.is_empty() {
                     return panel.child(self.empty_state("empty.tasks", "empty.tasks_hint"));
                 }
+                let cols = self.task_cols();
+                let stop_w = ms.action_box();
+                let widths = self.act_widths_less(&cols, stop_w + ms.edge_gap());
+                panel = panel.child(
+                    self.act_head(&cols, &widths).child(div().w(px(stop_w)).flex_none()),
+                );
                 let mut list = self.panel_list("tasks-list");
+                let now = crate::workspace::now_secs();
+                let off = crate::workspace::local_offset();
                 for task in self.tasks.iter().rev().take(200) {
                     let (id, running, call) = (task.id, task.running(), task.call_id);
-                    // The row, and — while it is running — a Stop on it. A list
-                    // that shows a statement working and offers no way to stop
-                    // it is a list of things to wait for; the tab it came from
-                    // may not even be open any more.
-                    let mut row = div()
-                        .id(SharedString::from(format!("task-{id}")))
-                        .w_full()
-                        .overflow_hidden()
-                        .px_2()
-                        .py_1()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .cursor_pointer()
-                        .hover(|d| d.bg(t.hover_mark()));
-                    row = row.child(
-                        div().flex_1().min_w_0().child(self.line(
-                            format!("{} · {}", task.label, fmt_duration(task.duration())),
-                            ms.small(),
-                            if task.failed() { t.error() } else { t.muted() },
-                            ms.line_w() - ms.base() * 3.0,
-                        )),
-                    );
-                    if let (true, Some(call_id)) = (running, call) {
+                    let (word, colour) = if running {
+                        (self.tr("act.state.running").to_string(), t.accent())
+                    } else if task.failed() {
+                        (self.tr("act.state.failed").to_string(), t.error())
+                    } else {
+                        (self.tr("act.state.done").to_string(), t.success())
+                    };
+                    let began = now - task.started.elapsed().as_secs() as i64;
+                    let cells = vec![
+                        (crate::workspace::clock(began, now, off), t.muted()),
+                        (task.label.clone(), t.fg()),
+                        (fmt_duration(task.duration()), t.muted()),
+                        (word, colour),
+                    ];
+                    let mut row = self.act_row(format!("task-{id}"), &cols, &widths, cells, self.task_pick == Some(id));
+                    // An export has a task and no call of its own to cancel;
+                    // it is stopped as an export.
+                    let is_export = self.exporting.as_ref().map(|e| e.task) == Some(id);
+                    if running && (call.is_some() || is_export) {
+                        // The row, and — while it is running — a Stop on it. A
+                        // list that shows a statement working and offers no
+                        // way to stop it is a list of things to wait for.
                         row = row.child(
-                            div()
-                                .id(SharedString::from(format!("stop-task-{id}")))
-                                .flex_none()
-                                .cursor_pointer()
+                            crate::widgets::action(SharedString::from(format!("stop-task-{id}")))
+                                .w(px(stop_w))
                                 .hover(|d| d.bg(t.hover_mark()))
                                 .tooltip(self.tip("tip.stop_task", None))
                                 .child(self.action_el("\u{f00d}", t.error()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.ask(
-                                        Pending::Ignore("cancel"),
-                                        "query.cancel",
-                                        json!({ "call_id": call_id }),
-                                    );
+                                    match call {
+                                        Some(call_id) if !is_export => this.ask(
+                                            Pending::Ignore("cancel"),
+                                            "query.cancel",
+                                            json!({ "call_id": call_id }),
+                                        ),
+                                        _ => this.stop_export(),
+                                    }
                                     cx.notify();
                                 })),
                         );
+                    } else {
+                        row = row.child(div().w(px(stop_w)).flex_none());
                     }
-                    // A failure keeps its words. `Task::open` has always said a
-                    // failed task starts expanded, and nothing ever drew the
-                    // expansion, so the reason was kept and never shown.
-                    let mut cell = div().w_full().flex().flex_col();
-                    cell = cell.child(row.on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(t) = this.tasks.iter_mut().find(|t| t.id == id) {
-                            t.open = !t.open;
-                        }
+                    list = list.child(row.on_click(cx.listener(move |this, _, _, cx| {
+                        this.task_pick = Some(id);
                         cx.notify();
                     })));
-                    if task.open {
-                        if let Some(err) = task.error.clone() {
-                            cell = cell.child(
-                                div()
-                                    .w_full()
-                                    .px_2()
-                                    .pb_1()
-                                    .text_size(ms.tiny())
-                                    .text_color(t.error())
-                                    .child(SharedString::from(err)),
-                            );
-                        }
-                    }
-                    list = list.child(cell);
                 }
+                let detail = self.task_detail();
                 // The log, under the tasks. Everything the client learned and
                 // had nowhere to say: a plaintext link, a classify it could not
                 // run, a panel that failed to load.
                 if !self.log.is_empty() {
-                    panel = panel.child(list);
+                    panel = panel.child(list).child(detail);
                     panel = panel.child(
                         self.divider_section(&format!("{} ({})", self.tr("panel.log"), self.log.len())),
                     );
@@ -9031,42 +9933,508 @@ impl Workspace {
                             _ => t.muted(),
                         };
                         lines = lines.child(
-                            div().w_full().overflow_hidden().px_2().py(px(1.0)).child(self.line(
+                            div().w_full().overflow_hidden().px_2().py(px(ms.row_pad())).child(self.line(
                                 text.clone(),
                                 ms.small(),
                                 colour,
-                                ms.line_w(),
+                                self.info_line_w(),
                             )),
                         );
                     }
                     return panel.child(lines);
                 }
+                return panel.child(list).child(detail);
+            }
+            _ => {}
+        }
+        panel
+    }
+
+    /// One column of an activity table: its heading, its width (`None` takes
+    /// what the others leave), and whether it is a number, set to the right.
+    fn hist_cols(&self) -> Vec<(&'static str, Option<f32>, bool)> {
+        let b = self.scale.base();
+        vec![
+            ("act.col.time", Some(b * 7.0), false),
+            ("act.col.conn", Some(b * 10.0), false),
+            ("act.col.statement", None, false),
+            ("act.col.took", Some(b * 5.0), true),
+            ("act.col.rows", Some(b * 5.0), true),
+            ("act.col.result", Some(b * 7.0), false),
+        ]
+    }
+
+    fn audit_cols(&self) -> Vec<(&'static str, Option<f32>, bool)> {
+        let b = self.scale.base();
+        vec![
+            ("act.col.time", Some(b * 7.0), false),
+            ("act.col.conn", Some(b * 10.0), false),
+            ("act.col.statement", None, false),
+            ("act.col.path", Some(b * 7.0), false),
+            ("act.col.rows", Some(b * 5.0), true),
+            ("act.col.result", Some(b * 7.0), false),
+        ]
+    }
+
+    /// The widths, with the statement taking what is left of the tab — so
+    /// the statement is what a narrow window cuts, never the time or the
+    /// verdict.
+    fn act_widths(&self, cols: &[(&'static str, Option<f32>, bool)]) -> Vec<f32> {
+        let ms = self.scale;
+        let gaps = ms.edge_gap() * cols.len().saturating_sub(1) as f32;
+        let fixed: f32 = cols.iter().filter_map(|c| c.1).sum();
+        let rest = (self.info_line_w() - fixed - gaps - ms.edge_gap() * 2.0).max(ms.base() * 10.0);
+        cols.iter().map(|c| c.1.unwrap_or(rest)).collect()
+    }
+
+    fn act_cell(&self, text: String, colour: Rgba, w: f32, right: bool) -> gpui::AnyElement {
+        let ms = self.scale;
+        if right {
+            return div()
+                .w(px(w))
+                .flex_none()
+                .flex()
+                .justify_end()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_size(ms.small())
+                .text_color(colour)
+                .child(SharedString::from(text))
+                .into_any_element();
+        }
+        self.line(text, ms.small(), colour, w).into_any_element()
+    }
+
+    fn act_head(&self, cols: &[(&'static str, Option<f32>, bool)], widths: &[f32]) -> gpui::Div {
+        let (t, ms) = (self.t(), self.scale);
+        let mut head = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(ms.edge_gap()))
+            .px_2()
+            .py(px(ms.row_pad()))
+            .border_b_1()
+            .border_color(t.border_subtle());
+        for (c, w) in cols.iter().zip(widths) {
+            head = head.child(self.act_cell(self.tr(c.0).to_string(), t.muted(), *w, c.2));
+        }
+        head
+    }
+
+    fn act_row(
+        &self,
+        id: String,
+        cols: &[(&'static str, Option<f32>, bool)],
+        widths: &[f32],
+        cells: Vec<(String, Rgba)>,
+        picked: bool,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (t, ms) = (self.t(), self.scale);
+        let mut row = div()
+            .id(SharedString::from(id))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(ms.edge_gap()))
+            .px_2()
+            .py(px(ms.row_pad()))
+            .border_b_1()
+            .border_color(t.border_subtle())
+            .cursor_pointer()
+            .hover(|d| d.bg(t.hover_mark()))
+            .when(picked, |d| d.bg(t.selected_mark()));
+        for ((text, colour), (c, w)) in cells.into_iter().zip(cols.iter().zip(widths)) {
+            row = row.child(self.act_cell(text, colour, *w, c.2));
+        }
+        row
+    }
+
+    /// A history row's state, in words and a colour.
+    fn hist_state(&self, state: Option<&str>) -> (String, Rgba) {
+        let t = self.t();
+        match state {
+            Some("done") => (self.tr("act.state.done").to_string(), t.success()),
+            Some("failed") => (self.tr("act.state.failed").to_string(), t.error()),
+            Some("cancelled") => (self.tr("act.state.cancelled").to_string(), t.warning()),
+            Some(other) => (other.to_string(), t.muted()),
+            None => ("\u{2014}".into(), t.muted()),
+        }
+    }
+
+    /// An audit outcome, in words.
+    fn outcome_word(&self, outcome: &str) -> String {
+        let key = match outcome {
+            "applied" => "act.out.applied",
+            "refused" => "act.out.refused",
+            "failed" => "act.out.failed",
+            "cancelled" => "act.out.cancelled",
+            "connected" => "act.out.connected",
+            "disconnected" => "act.out.disconnected",
+            other => return other.to_string(),
+        };
+        self.tr(key).to_string()
+    }
+
+    fn task_cols(&self) -> Vec<(&'static str, Option<f32>, bool)> {
+        let b = self.scale.base();
+        vec![
+            ("act.col.started", Some(b * 7.0), false),
+            ("act.col.task", None, false),
+            ("act.col.took", Some(b * 6.0), true),
+            ("act.col.result", Some(b * 7.0), false),
+        ]
+    }
+
+    /// `act_widths`, with room kept at the end of the row for a control.
+    fn act_widths_less(&self, cols: &[(&'static str, Option<f32>, bool)], less: f32) -> Vec<f32> {
+        let mut w = self.act_widths(cols);
+        if let Some(i) = cols.iter().position(|c| c.1.is_none()) {
+            w[i] = (w[i] - less).max(self.scale.base() * 10.0);
+        }
+        w
+    }
+
+    /// The chosen task in full: what it was, and — for one that failed — the
+    /// whole of why, which a cell in a table can only begin to say.
+    fn task_detail(&self) -> gpui::AnyElement {
+        let t = self.t();
+        let Some(task) = self.task_pick.and_then(|id| self.tasks.iter().find(|x| x.id == id)) else {
+            return self.act_empty_pane();
+        };
+        let meta = vec![fmt_duration(task.duration())];
+        let note = task.error.clone().map(|e| (e, t.error()));
+        self.act_pane(meta, Some((task.label.clone(), t.fg())), note).into_any_element()
+    }
+
+    /// The pane under an activity table: the chosen row IN FULL.
+    ///
+    /// A line in a table is cut to the column, and a statement is exactly the
+    /// thing that is too long for one; so the whole of it is here, wrapped,
+    /// with what can be done with it.
+    fn act_pane(&self, meta: Vec<String>, body: Option<(String, Rgba)>, note: Option<(String, Rgba)>) -> gpui::Div {
+        let (t, ms) = (self.t(), self.scale);
+        let mut line = div().flex().flex_wrap().gap(px(ms.edge_gap() * 2.0));
+        for m in meta {
+            line = line.child(self.small(m, t.muted()));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_2()
+            .px_4()
+            .py_2()
+            .border_t_1()
+            .border_color(t.border_subtle())
+            .bg(t.panel())
+            .child(line)
+            .children(note.map(|(n, c)| div().text_size(ms.small()).text_color(c).child(SharedString::from(n))))
+            .children(body.map(|(b, c)| {
+                div()
+                    .id("act-body")
+                    .max_h(px(ms.base() * 12.0))
+                    .overflow_y_scroll()
+                    .px_2()
+                    .py_2()
+                    .bg(t.base())
+                    .border_1()
+                    .border_color(t.border_subtle())
+                    .text_size(ms.small())
+                    .text_color(c)
+                    .child(SharedString::from(b))
+            }))
+    }
+
+    fn act_empty_pane(&self) -> gpui::AnyElement {
+        let (t, ms) = (self.t(), self.scale);
+        div()
+            .flex_none()
+            .px_4()
+            .py_2()
+            .border_t_1()
+            .border_color(t.border_subtle())
+            .bg(t.panel())
+            .text_size(ms.small())
+            .child(self.small(self.tr("act.pick_hint"), t.muted()))
+            .into_any_element()
+    }
+
+    fn hist_detail(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let (t, ms) = (self.t(), self.scale);
+        let Some(h) = self.hist_pick.and_then(|id| self.history.iter().find(|h| h.id == id)) else {
+            return self.act_empty_pane();
+        };
+        let (word, colour) = self.hist_state(h.state.as_deref());
+        let conn = h.conn.clone().unwrap_or_default();
+        let mut meta = Vec::new();
+        if let Some(ts) = h.ts {
+            meta.push(crate::workspace::clock(ts, crate::workspace::now_secs(), crate::workspace::local_offset()));
+        }
+        meta.push(if conn.is_empty() { "\u{2014}".into() } else { conn.clone() });
+        if let Some(m) = h.ms {
+            meta.push(format!("{m} ms"));
+        }
+        if let Some(r) = h.rows {
+            meta.push(self.lang.fill("audit.rows", &[("n", &r)]));
+        }
+        let st = h.statement.clone();
+        let buttons = div()
+            .flex()
+            .gap_2()
+            .child(btn(t, ms, "act-open", self.tr("act.open"), Btn::Secondary).on_click(cx.listener({
+                let (c, s) = (conn.clone(), st.clone());
+                move |this, _, _, cx| {
+                    let title = crate::workspace::draft_title_or(&s, this.lang.tr("tab.draft"));
+                    this.open_sql(&c, &title, &s, cx);
+                    cx.notify();
+                }
+            })))
+            .child(btn(t, ms, "act-rerun", self.tr("act.rerun"), Btn::Secondary).on_click(cx.listener({
+                let (c, s) = (conn.clone(), st.clone());
+                move |this, _, _, cx| {
+                    let title = crate::workspace::draft_title_or(&s, this.lang.tr("tab.draft"));
+                    this.open_sql(&c, &title, &s, cx);
+                    if let Some(tb) = this.tabs.get(this.active) {
+                        let id = tb.id;
+                        this.run_tab(id, cx);
+                    }
+                    cx.notify();
+                }
+            })))
+            .child(btn(t, ms, "act-copy", self.tr("act.copy"), Btn::Secondary).on_click(cx.listener({
+                let s = st.clone();
+                move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(s.clone()))
+            })));
+        self.act_pane(meta, Some((st, t.fg())), Some((word, colour)))
+            .child(buttons)
+            .into_any_element()
+    }
+
+    fn audit_detail(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let (t, ms) = (self.t(), self.scale);
+        let Some(a) = self.audit_open.and_then(|id| self.audit.iter().find(|a| a.id == id)) else {
+            return self.act_empty_pane();
+        };
+        let mut meta = Vec::new();
+        if let Some(ts) = a.ts {
+            meta.push(crate::workspace::clock(ts, crate::workspace::now_secs(), crate::workspace::local_offset()));
+        }
+        meta.push(a.conn.clone().unwrap_or_else(|| "\u{2014}".into()));
+        meta.push(a.path.clone());
+        if let Some(p) = &a.policy {
+            meta.push(p.clone());
+        }
+        if let Some(n) = a.affected {
+            meta.push(self.lang.fill("audit.rows", &[("n", &n)]));
+        }
+        if let Some(m) = a.ms {
+            meta.push(format!("{m} ms"));
+        }
+        if a.confirmed {
+            meta.push(self.tr("audit.confirmed").to_string());
+        }
+        let colour = match a.outcome.as_str() {
+            "refused" => t.warning(),
+            "failed" => t.error(),
+            _ => t.muted(),
+        };
+        let verdict = match &a.reason {
+            Some(r) => format!("{} \u{2014} {r}", self.outcome_word(&a.outcome)),
+            None => self.outcome_word(&a.outcome),
+        };
+        let body = if !a.statement.is_empty() {
+            Some((a.statement.clone(), t.fg()))
+        } else {
+            a.fingerprint.as_ref().map(|fp| (self.lang.fill("audit.shape", &[("fp", fp)]), t.muted()))
+        };
+        let mut pane = self.act_pane(meta, body, Some((verdict, colour)));
+        if !a.statement.is_empty() {
+            let (c, s) = (a.conn.clone().unwrap_or_default(), a.statement.clone());
+            pane = pane.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .when(!c.is_empty(), |d| {
+                        d.child(btn(t, ms, "aud-open", self.tr("act.open"), Btn::Secondary).on_click(cx.listener({
+                            let (c, s) = (c.clone(), s.clone());
+                            move |this, _, _, cx| {
+                                let title = crate::workspace::draft_title_or(&s, this.lang.tr("tab.draft"));
+                                this.open_sql(&c, &title, &s, cx);
+                                cx.notify();
+                            }
+                        })))
+                    })
+                    .child(btn(t, ms, "aud-copy", self.tr("act.copy"), Btn::Secondary).on_click(cx.listener(
+                        move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(s.clone())),
+                    ))),
+            );
+        }
+        pane.into_any_element()
+    }
+
+    /// An information tab: for the activity, its three parts as chips over
+    /// the list of the one in front.
+    fn tool_el(&self, tool: crate::workspace::Tool, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let (t, ms) = (self.t(), self.scale);
+        if tool == crate::workspace::Tool::Instance {
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .px_2()
+                .child(self.info_body(Rail::Instance, cx))
+                .into_any_element();
+        }
+        let mut chips = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(t.border_subtle());
+        for r in [Rail::History, Rail::Audit, Rail::Tasks] {
+            chips = chips.child(
+                chip(t, ms, SharedString::from(format!("act-{}", r.label())), self.tr(r.key()), self.activity_sub == r)
+                    .on_click(cx.listener(move |this, _, _, cx| this.go_rail(r, cx))),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(chips)
+            .child(div().flex().flex_col().flex_1().min_h_0().px_2().child(self.info_body(self.activity_sub, cx)))
+            .into_any_element()
+    }
+
+    fn panel_el(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.t();
+        let ms = self.scale;
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .w(px(ms.panel_w()))
+            .flex_none()
+            .h_full()
+            // Nothing in a panel may paint outside its column. Set HERE rather
+            // than on each row, so it holds for the panels not written yet: a
+            // long path or a long statement leaking over the result area is a
+            // bug per panel if the rule lives in the rows, and impossible if it
+            // lives in the container.
+            .overflow_hidden()
+            // The leading for everything in here, set ONCE on the container
+            // rather than per row. A line box the size of the text leaves
+            // nothing below the baseline, and the tails of `p`, `y` and `д` are
+            // drawn below it — which is why they were meeting the bottom edge
+            // and being cut. Inherited, so a row written later cannot forget.
+            .line_height(ms.line_h())
+            .bg(t.panel())
+            .border_r_1()
+            .border_color(t.border_subtle());
+
+        match self.rail {
+            Rail::Scripts => {
+                panel = panel.child(self.section(self.lang.tr("rail.scripts")));
+                panel = panel.child(
+                    div().px_2().py_1().child(
+                        btn(t, ms, "script-new", self.lang.tr("script.new"), Btn::Secondary)
+                            .on_click(cx.listener(|this, _, _, cx| this.new_script_tab(cx))),
+                    ),
+                );
+                if self.scripts.is_empty() {
+                    // Two DIFFERENT lines: the empty state says what is
+                    // missing and then what to do about it, and passing one
+                    // key twice printed "No saved scripts yet." under itself.
+                    return panel.child(self.empty_state("script.none", "script.none_hint"));
+                }
+                // A LIST OF ITS OWN, which scrolls: a connection with thirty
+                // scripts is thirty rows, and rows added straight to the panel
+                // are squeezed by `h_full` + `overflow_hidden` with no scroll
+                // to save them.
+                let mut list = self.panel_list("scripts-list");
+                for sc in self.scripts.clone() {
+                    let name = sc.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                    let conn = sc.get("conn").and_then(Value::as_str).unwrap_or("").to_string();
+                    let lang = sc.get("lang").and_then(Value::as_str).unwrap_or("bash").to_string();
+                    let body = sc.get("body").and_then(Value::as_str).unwrap_or("").to_string();
+                    // WHOSE it is. A global script shows up in every
+                    // connection's list, and opening one without knowing that
+                    // is how somebody edits the shared copy by accident.
+                    let whose = if conn.is_empty() {
+                        self.lang.tr("script.global").to_string()
+                    } else {
+                        conn.clone()
+                    };
+                    let open = (name.clone(), lang.clone(), conn.clone(), body.clone());
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!("sc-{conn}-{name}")))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py(px(ms.row_pad()))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(t.hover_mark()))
+                            .child(self.icon_inline("\u{f120}", t.muted()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(ms.small())
+                                    .child(SharedString::from(name.clone())),
+                            )
+                            .child(self.small(format!("{lang} \u{b7} {whose}"), t.muted()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let (n, l, c, b) = open.clone();
+                                this.open_script_tab(n, l, c, b, cx);
+                            })),
+                    );
+                }
+                // RETURNS ITS OWN LIST. Without this the match falls through
+                // and the connections panel is drawn underneath — which is
+                // exactly what `--check-panels` was written to catch after
+                // Settings did the same thing, and what it then failed to
+                // catch here because it prints a sentence somebody has to
+                // compare by eye.
                 return panel.child(list);
             }
-            Rail::Connections => {}
+            // The connections are the panel's default, drawn after the
+            // match. The information is drawn by `info_body`, in a tab.
+            Rail::Connections | Rail::Instance | Rail::History | Rail::Audit | Rail::Tasks => {}
         }
 
-        panel = panel.child(div().px_2().py_1().child(self.field(ms.small(), self.filter.clone())));
-        panel = panel.child(
-            btn(t, ms, "new-conn", format!("{}  {}", "\u{f067}", self.lang.tr("panel.new_connection")), Btn::Link)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_form(None, cx);
-                    cx.notify();
-                })),
-        );
+        // ONE TREE. The heading, then each saved connection as a ROOT that
+        // opens onto everything of it: its dashboards, its picture, its
+        // schema. It used to be a list of connections at the top and then each
+        // open one AGAIN under a heading of its own name — the same thing in
+        // two places, with the list that could not fold pushing the schema
+        // down.
         let filter = self.filter.read(cx).text().to_string();
         let connected = self.conns.len();
-        // The saved connections AND every open connection's schema below them:
-        // one list, because a deep tree is exactly what pushes a heading off the
-        // top of a panel that is not scrolling.
+        panel = panel.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .pt_2()
+                .pb_1()
+                .child(div().flex_1().min_w_0().text_size(ms.small()).text_color(t.fg()).child(self.tr("panel.connections")))
+                .child(self.small(self.lang.fill("panel.n_connected", &[("n", &connected)]), t.muted()))
+                .child(
+                    self.row_action("new-conn".into(), "\u{f067}", "panel.new_connection", t.accent(), cx.listener(|this, _, _, cx| {
+                        this.open_form(None, cx);
+                        cx.notify();
+                    })),
+                ),
+        );
+        panel = panel.child(div().px_2().pb_1().child(self.field(ms.small(), self.filter.clone())));
         let mut list = self.panel_list("connections-list");
-        list = list.child(self.divider_section(&format!(
-            "{} ({connected} {} · {} {})",
-            self.lang.tr("panel.connections"),
-            self.lang.tr("panel.connected"),
-            self.saved.len().saturating_sub(connected),
-            self.lang.tr("panel.idle")
-        )));
 
         if self.saved.is_empty() {
             list = list.child(self.empty_state("empty.connections", "empty.connections_hint"));
@@ -9080,10 +10448,16 @@ impl Workspace {
             let shown: Vec<&SavedConnection> = names
                 .iter()
                 .filter_map(|n| self.saved.iter().find(|c| &c.name == n))
-                .filter(|c| crate::workspace::matches_filter(&c.name, &filter))
+                .filter(|c| {
+                    // A connection whose SCHEMA matches stays too: the filter
+                    // is "for connections and schema", and hiding the root of a
+                    // match hid the match.
+                    crate::workspace::matches_filter(&c.name, &filter)
+                        || self.live(&c.name).is_some_and(|l| {
+                            !filter.is_empty() && l.nodes.iter().any(|n| crate::workspace::node_matches(n, &filter))
+                        })
+                })
                 .collect();
-            // A folder with nothing matching the filter is not drawn: a heading
-            // over nothing is a folder that looks empty rather than filtered.
             if shown.is_empty() {
                 continue;
             }
@@ -9096,18 +10470,13 @@ impl Workspace {
                         .flex()
                         .items_center()
                         .gap_1()
-                        .px_2()
-                        .py(px(1.0))
+                        .pl(px(self.tree_pad(0)))
+                        .pr_2()
+                        .py(px(ms.row_pad()))
                         .cursor_pointer()
                         .hover(|d| d.bg(t.hover_mark()))
-                        .child(self.icon_inline(
-                            if open { "\u{f0d7}" } else { "\u{f0da}" },
-                            t.muted(),
-                        ))
-                        .child(self.small(
-                            format!("{} ({})", name, shown.len()),
-                            t.title(),
-                        ))
+                        .child(self.caret(open))
+                        .child(self.small(format!("{} ({})", name, shown.len()), t.title()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !this.shut_groups.remove(&key) {
                                 this.shut_groups.insert(key.clone());
@@ -9123,88 +10492,182 @@ impl Workspace {
             order.extend(shown);
         }
         for c in order {
-            let live = self.conns.iter().find(|l| l.name == c.name);
-            let is_live = live.is_some();
-            let is_front = self.tabs.get(self.active).map(|x| x.conn_name.as_str()) == Some(c.name.as_str());
-            // The padlock, for an OPEN connection only: a saved connection that
-            // is not connected has no transport yet, and a lock drawn over a
-            // spec would be a promise about something that has not happened.
-            let link = live.map(|l| crate::workspace::link_label(l.encrypted, l.tunneled));
-            let name = c.name.clone();
-            let name2 = c.name.clone();
-            list = list.child(
+            list = list.child(self.conn_row(c, cx));
+            if let Some(confirm) = self.conn_rm_card(&c.name, cx) {
+                list = list.child(confirm);
+            }
+            let Some(live) = self.conns.iter().find(|l| l.name == c.name) else { continue };
+            // OPEN unless folded: a connection somebody has just opened is one
+            // they want to look into.
+            if self.shut_conns.contains(&live.name) && filter.is_empty() {
+                continue;
+            }
+            list = list.children(self.conn_inside(live, &filter, cx));
+        }
+                // The tree's own key context and focus: a click on a row gives it the
+        // — on the LIST, not the panel: the filter above it is a text field,
+        // and `j` typed there is a letter.
+        // focus, and from then the arrows walk the tree.
+        let tree = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .track_focus(&self.tree_focus)
+            .key_context("Tree")
+            .on_action(cx.listener(|this, _: &TreeDown, _, cx| this.tree_step(1, cx)))
+            .on_action(cx.listener(|this, _: &TreeUp, _, cx| this.tree_step(-1, cx)))
+            .on_action(cx.listener(|this, _: &TreeIn, _, cx| this.tree_in(cx)))
+            .on_action(cx.listener(|this, _: &TreeOut, _, cx| this.tree_out(cx)))
+            .on_action(cx.listener(|this, _: &TreeOpen, _, cx| this.tree_open(cx)))
+            .on_action(cx.listener(|this, _: &TreeEdit, _, cx| this.tree_conn_act(false, cx)))
+            .on_action(cx.listener(|this, _: &TreeRemove, _, cx| this.tree_conn_act(true, cx)))
+            .child(list);
+        // The keys, once a row has been chosen: a tree that answers the arrows
+        // says so, or nobody tries.
+        let keys = self.tree_cursor.is_some().then(|| {
+            div()
+                .flex_none()
+                .px_2()
+                .py_1()
+                .border_t_1()
+                .border_color(t.border_subtle())
+                .child(self.small(self.tr("tree.keys_hint"), t.muted()))
+        });
+        panel.child(tree).children(keys)
+    }
+
+    /// An action on a tree row that appears only when it is wanted: under the
+    /// pointer, or on the row the keyboard is on.
+    ///
+    /// Shown on every row all the time, the edit and remove marks were half of
+    /// what the connection list said, and the biggest of them was the one that
+    /// deletes. Visible under the pointer ITSELF as well as the row's: an
+    /// action blocks the pointer, and a blocked row is not a hovered row — the
+    /// tab cross vanished from under the pointer that way.
+    fn hover_action(&self, id: String, glyph: &'static str, key: &'static str, colour: Rgba) -> gpui::Stateful<gpui::Div> {
+        let t = self.t();
+        // ALWAYS THERE, and in colour: hidden until hovered, they were controls
+        // nobody found, and grey they read as decoration.
+        crate::widgets::action(SharedString::from(id))
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(|d| d.bg(t.hover_mark()))
+            .tooltip(self.tip(key, None))
+            // The TIGHT box: three of them side by side in a full one each,
+            // with the row's gap between, was a third of the row spent on air.
+            .child(self.action_tight(glyph, colour))
+    }
+
+    /// One saved connection: the ROOT of its part of the tree.
+    fn conn_row(&self, c: &SavedConnection, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let (t, ms) = (self.t(), self.scale);
+        let live = self.conns.iter().find(|l| l.name == c.name);
+        let is_live = live.is_some();
+        let is_front = self.tabs.get(self.active).map(|x| x.conn_name.as_str()) == Some(c.name.as_str());
+        let open = is_live && !self.shut_conns.contains(&c.name);
+        let cursor = self.tree_cursor.as_deref() == Some(format!("conn:{}", c.name).as_str());
+        // The padlock, for an OPEN connection only: a saved connection that is
+        // not connected has no transport yet.
+        let link = live.map(|l| crate::workspace::link_label(l.encrypted, l.tunneled));
+        let group = SharedString::from(format!("cr-{}", c.name));
+        let name = c.name.clone();
+        // THE NAME'S ROOM is what the rest of the row leaves: the fold, the
+        // dot, the driver, the padlock and the badge, the three buttons, and
+        // the gaps between them. It was a guess from before the buttons, and
+        // the name was drawn straight over the driver beside it.
+        let env = c.spec.get("env").and_then(Value::as_str);
+        let small = f32::from(ms.small());
+        let gap = ms.icon_gap() * 2.0;
+        let others = ms.base()                                         // fold
+            + small                                                    // dot
+            + c.driver.chars().count() as f32 * self.char_ratio * small // driver
+            + if link.is_some() { small } else { 0.0 }
+            + env.map_or(0.0, |e| e.chars().count() as f32 * self.char_ratio * small + ms.base())
+            + ms.action_box() * 0.62 * 3.0 + 4.0
+            + gap * if link.is_some() { 5.0 } else { 4.0 }
+            + ms.edge_gap() * 2.0;
+        let name_w = (ms.panel_w() - others).max(ms.base() * 3.0);
+        div()
+            .id(SharedString::from(format!("conn-{}", c.name)))
+            .group(group.clone())
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl(px(self.tree_pad(0)))
+            .pr_2()
+            .h(px(ms.panel_row_h()))
+            .cursor_pointer()
+            .hover(|d| d.bg(t.hover_mark()))
+            .when(cursor, |d| d.bg(t.selected_mark()))
+            // The connection the TAB IN FRONT belongs to carries the accent edge.
+            .map(|d| crate::widgets::edge(d, t, is_front || cursor))
+            .child(
+                // FOLD. On a connection that is not open, the arrow opens it —
+                // there is nothing inside to show until it is connected.
+                crate::widgets::action(SharedString::from(format!("cf-{}", c.name)))
+                    .child(self.caret(open))
+                    .on_click(cx.listener({
+                        let n = c.name.clone();
+                        move |this, _, _, cx| {
+                            this.tree_cursor = Some(format!("conn:{n}"));
+                            this.fold_conn(&n);
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
                 div()
-                    .id(SharedString::from(format!("conn-{}", c.name)))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    // Tall enough for the text AND the action in it, derived
-                    // rather than chosen — see `panel_row_h`.
-                    .h(px(ms.panel_row_h()))
-                    .cursor_pointer()
-                    .hover(|d| d.bg(t.hover_mark()))
-                    // The connection the TAB IN FRONT belongs to carries the
-                    // accent edge; being connected is a filled background. Both
-                    // were the same background before, so with four connections
-                    // open nothing said which one the result on screen came
-                    // from.
-                    .when(is_live, |d| d.bg(t.selected_mark()))
-                    .when(is_front, |d| d.border_l_2().border_color(t.accent()))
-                    .when(!is_front, |d| {
-                        d.border_l_2().border_color(gpui::transparent_black())
-                    })
+                    .text_size(ms.small())
+                    .text_color(if is_live { t.success() } else { t.muted() })
+                    .child(SharedString::from(if is_live { "\u{f111}" } else { "\u{f10c}" })),
+            )
+            .child(div().flex_1().min_w_0().overflow_hidden().child(self.line_tip(
+                c.name.clone(),
+                ms.body(),
+                if is_live { t.fg() } else { t.muted() },
+                name_w,
+                format!("cn-{}", c.name),
+            )))
+            .children(crate::widgets::env_badge(t, ms, env))
+            .children(link.map(|l| {
+                div()
+                    .id(SharedString::from(format!("lock-{}", c.name)))
+                    .flex_none()
+                    .text_size(ms.tiny())
+                    // Red, not muted: a plaintext link is the one thing in this
+                    // row somebody has to notice without hovering anything.
+                    .text_color(if l.safe { t.muted() } else { t.error() })
+                    .tooltip(self.tip(l.tip, None))
+                    .child(SharedString::from(l.glyph))
+            }))
+            .child(div().flex_none().child(self.small(c.driver.clone(), t.muted())))
+            .child({
+                let acts = div().flex().flex_none().items_center().gap(px(2.0));
+                // CONNECT OR DISCONNECT, as a control. It was a double click
+                // that nothing on screen mentioned. Close together: three
+                // buttons for one row are one group.
+                acts
                     .child(
-                        div()
-                            // At `small`, not `tiny`: the dot is the one mark in
-                            // this row that is read from across the screen.
-                            .text_size(ms.small())
-                            .text_color(if is_live { t.success() } else { t.muted() })
-                            .child(SharedString::from(if is_live { "\u{f111}" } else { "\u{f10c}" })),
+                        self.hover_action(
+                            format!("cp-{}", c.name),
+                            "\u{f011}",
+                            if is_live { "tip.disconnect_conn" } else { "tip.connect_conn" },
+                            // Green while it is connected, so the mark says the state
+                            // as well as offering to change it.
+                            if is_live { t.success() } else { t.accent() },
+                        )
+                        .on_click(cx.listener({
+                            let n = c.name.clone();
+                            move |this, _, _, cx| {
+                                this.toggle_conn(&n);
+                                cx.notify();
+                            }
+                        })),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.line_tip(
-                            c.name.clone(),
-                            ms.body(),
-                            if is_live { t.fg() } else { t.muted() },
-                            // The budget for the name: the driver's label, the
-                            // pencil, the x, and the padlock when there is one.
-                            ms.line_w() - ms.base() * if link.is_some() { 10.5 } else { 9.0 },
-                            format!("cn-{}", c.name),
-                        )),
-                    )
-                    .children(link.map(|l| {
-                        div()
-                            .id(SharedString::from(format!("lock-{}", c.name)))
-                            .flex_none()
-                            .text_size(ms.tiny())
-                            // Red, not muted: a plaintext link is the one thing
-                            // in this row somebody has to notice without
-                            // hovering anything.
-                            .text_color(if l.safe { t.muted() } else { t.error() })
-                            .tooltip(self.tip(l.tip, None))
-                            .child(SharedString::from(l.glyph))
-                    }))
-                    .child(div().flex_none().child(self.small(c.driver.clone(), t.muted())))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("edit-{}", c.name)))
-                            .flex_none()
-                            .cursor_pointer()
-                            // It was `tiny` and `muted` at the far edge, and
-                            // went unfound: somebody who cannot see how to edit
-                            // a connection concludes it cannot be edited. Now it
-                            // is at the icon size, in the accent, and it lights
-                            // up under the pointer.
-                            .hover(|d| d.bg(t.hover_mark()))
-                            .tooltip(self.tip("tip.edit_conn", None))
-                            // The ordinary foreground, not the accent: on a
-                            // palette with a quiet accent the pencil was barely
-                            // separable from the panel it sat on.
-                            .child(self.action_el("\u{f044}", t.fg()))
+                        self.hover_action(format!("edit-{}", c.name), "\u{f044}", "tip.edit_conn", t.warning())
                             .on_click(cx.listener({
                                 let (n, d, sp) = (c.name.clone(), c.driver.clone(), c.spec.clone());
                                 move |this, _, _, cx| {
@@ -9213,253 +10676,480 @@ impl Workspace {
                                 }
                             })),
                     )
-                    // Removing one was possible from nowhere at all: a
-                    // connection added by mistake stayed in the list forever.
+                    // EVERYTHING ELSE, removing included: the menu the right button
+                    // opens, for somebody who does not know the right button opens one.
                     .child(
-                        div()
-                            .id(SharedString::from(format!("rm-{}", c.name)))
-                            .flex_none()
-                            .cursor_pointer()
-                            .hover(|d| d.bg(t.hover_mark()))
-                            .tooltip(self.tip("tip.remove_conn", None))
-                            .child(self.action_el("\u{f00d}", t.muted()))
-                            .on_click(cx.listener({
-                                let n = c.name.clone();
-                                move |this, _, _, cx| {
-                                    // ASK, and ask the engine what would go with
-                                    // it while the question is on screen.
-                                    this.confirm_conn_rm = Some((n.clone(), None));
-                                    this.ask(
-                                        Pending::ConnQueryCount { name: n.clone() },
-                                        "store.queries.list",
-                                        json!({ "conn": n }),
-                                    );
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    // The RIGHT button offers everything this row can do, most
-                    // of which had no control at all: rename by opening the
-                    // window, remove from one small x, refresh from nowhere.
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener({
-                            let (n, live) = (c.name.clone(), is_live);
-                            // Folders are the store's, so an engine without the
-                            // field cannot be asked for one.
-                            let folders = self.hello.as_ref().map_or(false, |h| h.proto >= 16);
-                            move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                this.open_menu(
-                                    crate::menu::Target::Connection {
-                                        name: n.clone(),
-                                        live,
-                                        folders,
-                                    },
-                                    ev.position,
-                                    cx,
-                                );
-                            }
-                        }),
-                    )
-                    // A double click was tried here and taken out again. The
-                    // first click of a double click has already fired by the
-                    // time the second arrives, so "open the settings" also
-                    // connected or disconnected on the way — somebody reaching
-                    // for the form got their connection toggled instead. A
-                    // shortcut that does something else first is worse than no
-                    // shortcut. The pencil and the palette are the two ways in.
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.conns.iter().any(|l| l.name == name) {
-                            this.disconnect(&name);
-                        } else {
-                            this.connect(&name);
-                        }
-                        cx.notify();
-                    })),
-            );
-            let _ = name2;
-
-            // The question stands where the row is, with the count in it.
-            if let Some((who, count)) = self.confirm_conn_rm.clone() {
-                if who == c.name {
-                    let why = self
-                        .lang
-                        .tr("conn.remove_ask")
-                        .replace("{name}", &who)
-                        .replace("{n}", &count.map(|n| n.to_string()).unwrap_or_else(|| "…".into()));
-                    list = list.child(div().px_2().child(self.small(why, t.warning())));
-                    let (yes, no) = (who.clone(), who.clone());
-                    list = list.child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .px_2()
-                            .py_1()
-                            .child(
-                                btn(t, ms, format!("rm-yes-{who}"), self.tr("conn.remove_it"), Btn::Danger)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        // Disconnected first if it is open: an
-                                        // engine connection outliving the saved
-                                        // connection it came from is a session
-                                        // nothing in the window can name.
-                                        if this.conns.iter().any(|l| l.name == yes) {
-                                            this.disconnect(&yes);
-                                        }
-                                        this.ask(
-                                            Pending::ConnRemoved { name: yes.clone() },
-                                            "store.connections.remove",
-                                            json!({ "name": yes }),
-                                        );
-                                        this.confirm_conn_rm = None;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                btn(t, ms, format!("rm-no-{no}"), self.tr("conn.keep_it"), Btn::Quiet)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_conn_rm = None;
-                                        cx.notify();
-                                    })),
-                            ),
-                    );
-                }
-            }
-        }
-
-        // The schema of every open connection, each under its own heading, so
-        // two connections can be browsed at once — which is why a tab carries
-        // its connection.
-        for live in &self.conns {
-            // A RULE above the connection's name, not another quiet heading.
-            //
-            // Everything under it — its dashboards, its saved queries, its
-            // schema — is headed the same way, so a column of six headings in
-            // one weight said nothing about which of them starts a new
-            // CONNECTION and which is a part of the one above. The name is
-            // the only one of them that changes subject.
-            list = list.child(self.divider_section(&live.name));
-            if live.nodes.is_empty() {
-                list = list.child(div().px_2().child(self.small(self.tr("panel.loading"), t.muted())));
-            }
-            if !live.charts.is_empty() {
-                list = list.child(self.section(self.lang.tr("panel.saved_charts")));
-                for c in &live.charts {
-                    list = list.child(
-                        div()
-                            .id(SharedString::from(format!("sc-{}-{}", live.name, c.name)))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .pl(px(ms.gutter()))
-                            .pr_2()
-                            .py(px(2.0))
-                            .cursor_pointer()
-                            .hover(|d| d.bg(t.hover_mark()))
-                            .child(self.icon_inline("\u{f080}", t.accent()))
-                            .child(self.line_in(c.name.clone(), ms.small(), t.fg(), ms.line_w() - ms.base() - 14.0))
-                            .on_click(cx.listener({
-                                let (cn, n, sql, m, k) = (
-                                    live.name.clone(),
-                                    c.name.clone(),
-                                    c.sql.clone(),
-                                    c.measure.clone(),
-                                    c.kind.clone(),
-                                );
-                                move |this, _, _, cx| {
-                                    this.open_chart(&cn, &n, &sql, &m, &k, cx);
-                                    cx.notify();
-                                }
-                            }))
+                        self.hover_action(format!("more-{}", c.name), "\u{f141}", "tip.more_actions", t.title())
                             .on_mouse_down(
-                                MouseButton::Right,
+                                MouseButton::Left,
                                 cx.listener({
-                                    let (cn, n) = (live.name.clone(), c.name.clone());
+                                    let (n, live) = (c.name.clone(), is_live);
+                                    let folders = self.hello.as_ref().is_some_and(|h| h.proto >= 16);
                                     move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
                                         this.open_menu(
-                                            crate::menu::Target::Saved {
-                                                conn: cn.clone(),
-                                                name: n.clone(),
-                                                kind: crate::menu::SavedKind::Chart,
-                                            },
+                                            crate::menu::Target::Connection { name: n.clone(), live, folders },
                                             ev.position,
                                             cx,
                                         );
                                     }
                                 }),
                             ),
-                    );
+                    )
+            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener({
+                    let (n, live) = (c.name.clone(), is_live);
+                    let folders = self.hello.as_ref().is_some_and(|h| h.proto >= 16);
+                    move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        this.open_menu(
+                            crate::menu::Target::Connection { name: n.clone(), live, folders },
+                            ev.position,
+                            cx,
+                        );
+                    }
+                }),
+            )
+            // ONE click selects (and brings its tab forward), a DOUBLE click
+            // connects or disconnects — as before; the power mark is the same
+            // thing for somebody who did not know.
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                this.tree_cursor = Some(format!("conn:{name}"));
+                window.focus(&this.tree_focus);
+                let live = this.conns.iter().any(|l| l.name == name);
+                if ev.click_count() >= 2 {
+                    this.toggle_conn(&name);
+                } else if live {
+                    if let Some(at) = this.tabs.iter().position(|t| t.conn_name == name) {
+                        this.go_tab_at(at, cx);
+                    }
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// The tree's rows in drawn order — see `TreeRow`.
+    fn tree_rows(&self, cx: &gpui::App) -> Vec<TreeRow> {
+        let filter = self.filter.read(cx).text().to_string();
+        let mut out = Vec::new();
+        let groups = crate::workspace::group_connections(&self.saved);
+        for (group, names) in &groups {
+            if let Some(g) = group {
+                if self.shut_groups.contains(&format!("group:{g}")) {
+                    continue;
                 }
             }
-            // THE SCHEMA AS A PICTURE. One row, under the tree it is a
-            // picture of: it answers "how does this fit together", which is
-            // the question somebody has while looking at the tree and failing
-            // to answer it from a list of names.
-            list = list.child(
+            for n in names {
+                let Some(c) = self.saved.iter().find(|c| &c.name == n) else { continue };
+                let live = self.conns.iter().find(|l| l.name == c.name);
+                let keep = crate::workspace::matches_filter(&c.name, &filter)
+                    || live.is_some_and(|l| {
+                        !filter.is_empty() && l.nodes.iter().any(|n| crate::workspace::node_matches(n, &filter))
+                    });
+                if !keep {
+                    continue;
+                }
+                let root = format!("conn:{}", c.name);
+                out.push(TreeRow { key: root.clone(), parent: None, what: TreeWhat::Conn(c.name.clone()) });
+                let Some(live) = live else { continue };
+                if self.shut_conns.contains(&live.name) && filter.is_empty() {
+                    continue;
+                }
+                let cn = live.name.clone();
+                let bkey = format!("boards:{cn}");
+                out.push(TreeRow { key: bkey.clone(), parent: Some(root.clone()), what: TreeWhat::Fold });
+                if self.open_nodes.contains(&bkey) {
+                    out.push(TreeRow { key: format!("nb:{cn}"), parent: Some(bkey.clone()), what: TreeWhat::NewBoard(cn.clone()) });
+                    for b in &live.boards {
+                        out.push(TreeRow {
+                            key: format!("board:{cn}:{b}"),
+                            parent: Some(bkey.clone()),
+                            what: TreeWhat::Board(cn.clone(), b.clone()),
+                        });
+                    }
+                }
+                if !live.charts.is_empty() {
+                    let k = format!("charts:{cn}");
+                    out.push(TreeRow { key: k.clone(), parent: Some(root.clone()), what: TreeWhat::Fold });
+                    if self.open_nodes.contains(&k) {
+                        for ch in &live.charts {
+                            out.push(TreeRow {
+                                key: format!("chart:{cn}:{}", ch.name),
+                                parent: Some(k.clone()),
+                                what: TreeWhat::Chart(cn.clone(), ch.name.clone()),
+                            });
+                        }
+                    }
+                }
+                if !live.queries.is_empty() {
+                    let k = format!("queries:{cn}");
+                    out.push(TreeRow { key: k.clone(), parent: Some(root.clone()), what: TreeWhat::Fold });
+                    if self.open_nodes.contains(&k) {
+                        for q in &live.queries {
+                            out.push(TreeRow {
+                                key: format!("query:{cn}:{}", q.name),
+                                parent: Some(k.clone()),
+                                what: TreeWhat::Query(cn.clone(), q.name.clone()),
+                            });
+                        }
+                    }
+                }
+                out.push(TreeRow { key: format!("diag:{cn}"), parent: Some(root.clone()), what: TreeWhat::Diagram(cn.clone()) });
+                for node in live.nodes.iter().filter(|n| crate::workspace::node_matches(n, &filter)) {
+                    self.tree_nodes(&cn, node, &root, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    fn tree_nodes(&self, conn: &str, node: &Node, parent: &str, out: &mut Vec<TreeRow>) {
+        let key = crate::workspace::node_key(conn, &node.kind, &node.name, node.schema.as_deref());
+        let branch = !node.children.is_empty();
+        let object = matches!(node.kind.as_str(), "table" | "view" | "collection");
+        out.push(TreeRow {
+            key: key.clone(),
+            parent: Some(parent.to_string()),
+            what: TreeWhat::Node { conn: conn.to_string(), node: node.clone(), branch, object },
+        });
+        if branch && self.open_nodes.contains(&key) {
+            for ch in &node.children {
+                self.tree_nodes(conn, ch, &key, out);
+            }
+        }
+    }
+
+    /// Move the tree cursor by `by` rows, clamped.
+    fn tree_step(&mut self, by: i32, cx: &mut Context<Self>) {
+        let rows = self.tree_rows(cx);
+        if rows.is_empty() {
+            return;
+        }
+        let at = self.tree_cursor.as_ref().and_then(|k| rows.iter().position(|r| &r.key == k));
+        let next = match at {
+            None => 0,
+            Some(i) => (i as i32 + by).clamp(0, rows.len() as i32 - 1) as usize,
+        };
+        self.tree_cursor = Some(rows[next].key.clone());
+        cx.notify();
+    }
+
+    fn tree_here(&self, cx: &gpui::App) -> Option<TreeRow> {
+        let k = self.tree_cursor.as_ref()?;
+        self.tree_rows(cx).into_iter().find(|r| &r.key == k)
+    }
+
+    /// Is this row unfolded?
+    fn tree_is_open(&self, r: &TreeRow) -> bool {
+        match &r.what {
+            TreeWhat::Conn(n) => self.conns.iter().any(|l| &l.name == n) && !self.shut_conns.contains(n),
+            TreeWhat::Fold | TreeWhat::Node { .. } => self.open_nodes.contains(&r.key),
+            _ => false,
+        }
+    }
+
+    /// Right: unfold, or step into what is already unfolded.
+    fn tree_in(&mut self, cx: &mut Context<Self>) {
+        let Some(r) = self.tree_here(cx) else { return self.tree_step(0, cx) };
+        if self.tree_is_open(&r) {
+            return self.tree_step(1, cx);
+        }
+        match &r.what {
+            TreeWhat::Conn(n) => self.fold_conn(&n.clone()),
+            TreeWhat::Fold => {
+                self.open_nodes.insert(r.key.clone());
+            }
+            TreeWhat::Node { conn, node, branch, object } => {
+                if *branch {
+                    self.open_nodes.insert(r.key.clone());
+                } else if *object {
+                    let (c, n) = (conn.clone(), node.clone());
+                    self.toggle_inside(&r.key, &c, &n.name, n.schema.as_deref(), &n.kind);
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// Left: fold what is unfolded, else go to the row this one hangs from.
+    fn tree_out(&mut self, cx: &mut Context<Self>) {
+        let Some(r) = self.tree_here(cx) else { return };
+        if self.tree_is_open(&r) {
+            match &r.what {
+                TreeWhat::Conn(n) => {
+                    self.shut_conns.insert(n.clone());
+                }
+                _ => {
+                    self.open_nodes.remove(&r.key);
+                }
+            }
+        } else if let Some(p) = r.parent {
+            self.tree_cursor = Some(p);
+        }
+        cx.notify();
+    }
+
+    /// Enter: what a click on the row does.
+    fn tree_open(&mut self, cx: &mut Context<Self>) {
+        let Some(r) = self.tree_here(cx) else { return };
+        match r.what {
+            TreeWhat::Conn(n) => {
+                if self.conns.iter().any(|l| l.name == n) {
+                    self.fold_conn(&n);
+                } else {
+                    self.toggle_conn(&n);
+                }
+            }
+            TreeWhat::Fold => {
+                if !self.open_nodes.remove(&r.key) {
+                    self.open_nodes.insert(r.key.clone());
+                }
+            }
+            TreeWhat::NewBoard(c) => self.open_board(&c, "", cx),
+            TreeWhat::Board(c, b) => self.open_board(&c, &b, cx),
+            TreeWhat::Chart(c, name) => {
+                let found = self
+                    .conns
+                    .iter()
+                    .find(|l| l.name == c)
+                    .and_then(|l| l.charts.iter().find(|ch| ch.name == name))
+                    .map(|ch| (ch.sql.clone(), ch.measure.clone(), ch.kind.clone()));
+                if let Some((sql, m, k)) = found {
+                    self.open_chart(&c, &name, &sql, &m, &k, cx);
+                }
+            }
+            TreeWhat::Query(c, name) => {
+                let sql = self
+                    .conns
+                    .iter()
+                    .find(|l| l.name == c)
+                    .and_then(|l| l.queries.iter().find(|q| q.name == name))
+                    .map(|q| q.sql.clone());
+                if let Some(sql) = sql {
+                    self.open_sql(&c, &name, &sql, cx);
+                }
+            }
+            TreeWhat::Diagram(c) => self.open_diagram(&c, cx),
+            TreeWhat::Node { conn, node, branch, .. } => {
+                if branch {
+                    if !self.open_nodes.remove(&r.key) {
+                        self.open_nodes.insert(r.key.clone());
+                    }
+                } else {
+                    self.open_object(&conn, &node.name, node.schema.as_deref(), &node.kind, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// F2 and Delete: on a connection, edit it or ask to remove it.
+    fn tree_conn_act(&mut self, remove: bool, cx: &mut Context<Self>) {
+        let Some(TreeRow { what: TreeWhat::Conn(n), .. }) = self.tree_here(cx) else { return };
+        if remove {
+            self.run_menu(crate::menu::Act::RemoveConnection(n), cx);
+        } else if let Some(c) = self.saved.iter().find(|c| c.name == n) {
+            let (d, sp) = (c.driver.clone(), c.spec.clone());
+            self.open_form(Some((n, d, sp)), cx);
+        }
+        cx.notify();
+    }
+
+    /// Connect what is not connected, disconnect what is.
+    fn toggle_conn(&mut self, name: &str) {
+        if self.conns.iter().any(|l| l.name == name) {
+            self.disconnect(name);
+        } else {
+            self.shut_conns.remove(name);
+            self.connect(name);
+        }
+    }
+
+    /// Fold or unfold a connection; one that is not connected is connected.
+    fn fold_conn(&mut self, name: &str) {
+        if !self.conns.iter().any(|l| l.name == name) {
+            self.shut_conns.remove(name);
+            self.connect(name);
+        } else if !self.shut_conns.remove(name) {
+            self.shut_conns.insert(name.to_string());
+        }
+    }
+
+    /// The question "remove this connection?", standing where the row is.
+    fn conn_rm_card(&self, name: &str, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (t, ms) = (self.t(), self.scale);
+        let (who, count) = self.confirm_conn_rm.clone()?;
+        if who != name {
+            return None;
+        }
+        let why = self
+            .lang
+            .tr("conn.remove_ask")
+            .replace("{name}", &who)
+            .replace("{n}", &count.map(|n| n.to_string()).unwrap_or_else(|| "…".into()));
+        let (yes, no) = (who.clone(), who.clone());
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .child(div().px_2().child(self.small(why, t.warning())))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .child(
+                            btn(t, ms, format!("rm-yes-{who}"), self.tr("conn.remove_it"), Btn::Danger).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    // Disconnected first if it is open: an engine
+                                    // connection outliving the saved connection it
+                                    // came from is a session nothing can name.
+                                    if this.conns.iter().any(|l| l.name == yes) {
+                                        this.disconnect(&yes);
+                                    }
+                                    this.ask(
+                                        Pending::ConnRemoved { name: yes.clone() },
+                                        "store.connections.remove",
+                                        json!({ "name": yes }),
+                                    );
+                                    this.confirm_conn_rm = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            btn(t, ms, format!("rm-no-{no}"), self.tr("conn.keep_it"), Btn::Quiet).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.confirm_conn_rm = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// A FOLD inside a connection — its dashboards, charts, queries.
+    fn fold_row(
+        &self,
+        key: String,
+        glyph: &'static str,
+        label: SharedString,
+        count: usize,
+        depth: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let (t, ms) = (self.t(), self.scale);
+        let open = self.open_nodes.contains(&key);
+        let cursor = self.tree_cursor.as_deref() == Some(key.as_str());
+        div()
+            .id(SharedString::from(format!("fold-{key}")))
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl(px(self.tree_pad(depth)))
+            .pr_2()
+            .py(px(ms.row_pad()))
+            .cursor_pointer()
+            .hover(|d| d.bg(t.hover_mark()))
+            .when(cursor, |d| d.bg(t.selected_mark()))
+            .child(self.fold_box(Some(open)))
+            .child(self.icon_inline(glyph, t.accent()))
+            .child(self.small(label, t.fg()))
+            .child(self.small(count.to_string(), t.muted()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.tree_cursor = Some(key.clone());
+                window.focus(&this.tree_focus);
+                if !this.open_nodes.remove(&key) {
+                    this.open_nodes.insert(key.clone());
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// A leaf inside a fold: a board, a chart, a query, "new dashboard".
+    fn leaf_row(
+        &self,
+        id: String,
+        glyph: &'static str,
+        colour: Rgba,
+        label: SharedString,
+        depth: usize,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (t, ms) = (self.t(), self.scale);
+        let cursor = self.tree_cursor.as_deref() == Some(id.as_str());
+        let room = (ms.line_w() - self.tree_pad(depth) - self.caret_w() - ms.base() * 1.5).max(ms.base() * 3.0);
+        div()
+            .id(SharedString::from(id))
+            .flex()
+            .items_center()
+            .gap_1()
+            .pl(px(self.tree_pad(depth)))
+            .pr_2()
+            .py(px(ms.row_pad()))
+            .cursor_pointer()
+            .hover(|d| d.bg(t.hover_mark()))
+            .when(cursor, |d| d.bg(t.selected_mark()))
+            .child(self.fold_box(None))
+            .child(self.icon_inline(glyph, colour))
+            .child(self.line_in(label, ms.small(), if colour == t.accent() && glyph == "\u{f067}" { t.accent() } else { t.fg() }, room))
+    }
+
+    /// Everything inside one OPEN connection, at one indent under its root.
+    fn conn_inside(&self, live: &crate::workspace::Live, filter: &str, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let (t, ms) = (self.t(), self.scale);
+        let mut out: Vec<gpui::AnyElement> = Vec::new();
+        let cn = live.name.clone();
+        // EMPTY is not LOADING.
+        if live.nodes.is_empty() {
+            let word = if self.structure_seen.contains(&live.name) { "panel.empty_schema" } else { "panel.loading" };
+            out.push(
                 div()
-                    .id(SharedString::from(format!("diag-{}", live.name)))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .py(px(1.0))
-                    .cursor_pointer()
-                    .hover(|d| d.bg(t.hover_mark()))
-                    .child(self.icon_inline("\u{f0e8}", t.muted()))
-                    .child(self.small(self.lang.tr("panel.diagram"), t.fg()))
-                    .on_click(cx.listener({
-                        let cn = live.name.clone();
-                        move |this, _, _, cx| this.open_diagram(&cn, cx)
-                    })),
+                    .pl(px(self.tree_pad(1) + self.caret_w() + ms.icon_gap()))
+                    .child(self.small(self.tr(word), t.muted()))
+                    .into_any_element(),
             );
-            // Dashboards come before the saved charts, because a board is what
-            // somebody opens and a chart is what a board is made of.
-            list = list.child(self.section(self.lang.tr("panel.dashboards")));
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("nb-{}", live.name)))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .pl(px(ms.gutter()))
-                    .pr_2()
-                    .py(px(2.0))
-                    .cursor_pointer()
-                    .hover(|d| d.bg(t.hover_mark()))
+        }
+        // DASHBOARDS, folded: what somebody opens now and then is not three
+        // lines in front of the schema of every connection.
+        let bkey = format!("boards:{cn}");
+        out.push(self.fold_row(bkey.clone(), "\u{f00a}", self.tr("panel.dashboards"), live.boards.len(), 1, cx));
+        if self.open_nodes.contains(&bkey) {
+            let id = format!("nb:{cn}");
+            out.push(
+                self.leaf_row(id.clone(), "\u{f067}", t.accent(), self.tr("panel.new_dashboard"), 2)
                     .tooltip(self.tip("tip.new_board", None))
-                    .child(self.icon_inline("\u{f067}", t.accent()))
-                    .child(self.line_in(self.tr("panel.new_dashboard"), ms.small(), t.accent(), ms.line_w() - ms.base() - 14.0))
                     .on_click(cx.listener({
-                        let cn = live.name.clone();
+                        let cn = cn.clone();
                         move |this, _, _, cx| {
+                            this.tree_cursor = Some(id.clone());
                             this.open_board(&cn, "", cx);
                         }
-                    })),
+                    }))
+                    .into_any_element(),
             );
             for name in &live.boards {
-                list = list.child(
-                    div()
-                        .id(SharedString::from(format!("db-{}-{}", live.name, name)))
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .pl(px(ms.gutter()))
-                        .pr_2()
-                        .py(px(2.0))
-                        .cursor_pointer()
-                        .hover(|d| d.bg(t.hover_mark()))
+                let id = format!("board:{cn}:{name}");
+                out.push(
+                    self.leaf_row(id.clone(), "\u{f00a}", t.accent(), SharedString::from(name.clone()), 2)
                         .tooltip(self.tip("tip.open_board", None))
-                        .child(self.icon_inline("\u{f00a}", t.accent()))
-                        .child(self.line_in(name.clone(), ms.small(), t.fg(), ms.line_w() - ms.base() - 14.0))
                         .on_click(cx.listener({
-                            let (cn, n) = (live.name.clone(), name.clone());
+                            let (cn, n) = (cn.clone(), name.clone());
                             move |this, _, _, cx| {
+                                this.tree_cursor = Some(id.clone());
                                 this.open_board(&cn, &n, cx);
                             }
                         }))
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener({
-                                let (cn, n) = (live.name.clone(), name.clone());
+                                let (cn, n) = (cn.clone(), name.clone());
                                 move |this, ev: &gpui::MouseDownEvent, _, cx| {
                                     this.open_menu(
                                         crate::menu::Target::Saved {
@@ -9472,30 +11162,69 @@ impl Workspace {
                                     );
                                 }
                             }),
-                        ),
+                        )
+                        .into_any_element(),
                 );
             }
-            if !live.queries.is_empty() {
-                list = list.child(self.section(self.lang.tr("panel.saved_queries")));
-                for q in &live.queries {
-                    list = list.child(
-                        div()
-                            .id(SharedString::from(format!("sq-{}-{}", live.name, q.name)))
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .pl(px(ms.gutter()))
-                            .pr_2()
-                            .py(px(2.0))
-                            .cursor_pointer()
-                            .hover(|d| d.bg(t.hover_mark()))
-                            .child(self.icon_inline("\u{f15c}", t.accent()))
-                            .child(self.line_in(q.name.clone(), ms.small(), t.fg(), ms.line_w() - ms.base() - 14.0))
-                            // The same as the history: one click loads the
-                            // saved query, two run it.
+        }
+        if !live.charts.is_empty() {
+            let ckey = format!("charts:{cn}");
+            out.push(self.fold_row(ckey.clone(), "\u{f080}", self.tr("panel.saved_charts"), live.charts.len(), 1, cx));
+            if self.open_nodes.contains(&ckey) {
+                for c in &live.charts {
+                    let id = format!("chart:{cn}:{}", c.name);
+                    out.push(
+                        self.leaf_row(id.clone(), "\u{f080}", t.accent(), SharedString::from(c.name.clone()), 2)
                             .on_click(cx.listener({
-                                let (c, n, s) = (live.name.clone(), q.name.clone(), q.sql.clone());
+                                let (cn, n, sql, m, k) =
+                                    (cn.clone(), c.name.clone(), c.sql.clone(), c.measure.clone(), c.kind.clone());
+                                move |this, _, _, cx| {
+                                    this.tree_cursor = Some(id.clone());
+                                    this.open_chart(&cn, &n, &sql, &m, &k, cx);
+                                    cx.notify();
+                                }
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener({
+                                    let (cn, n) = (cn.clone(), c.name.clone());
+                                    move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        this.open_menu(
+                                            crate::menu::Target::Saved {
+                                                conn: cn.clone(),
+                                                name: n.clone(),
+                                                kind: crate::menu::SavedKind::Chart,
+                                            },
+                                            ev.position,
+                                            cx,
+                                        );
+                                    }
+                                }),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        if !live.queries.is_empty() {
+            let qkey = format!("queries:{cn}");
+            out.push(self.fold_row(qkey.clone(), "\u{f15c}", self.tr("panel.saved_queries"), live.queries.len(), 1, cx));
+            if self.open_nodes.contains(&qkey) {
+                for q in &live.queries {
+                    let id = format!("query:{cn}:{}", q.name);
+                    out.push(
+                        self.leaf_row(id.clone(), "\u{f15c}", t.accent(), SharedString::from(q.name.clone()), 2)
+                            // The same as the history: one click loads the saved
+                            // query, two run it.
+                            .on_click(cx.listener({
+                                let (c, n, s) = (cn.clone(), q.name.clone(), q.sql.clone());
                                 move |this, ev: &gpui::ClickEvent, _, cx| {
+                                    this.tree_cursor = Some(id.clone());
+                                    if ev.modifiers().secondary() {
+                                        this.open_draft_with(&c, &n, &s, cx);
+                                        cx.notify();
+                                        return;
+                                    }
                                     this.open_sql(&c, &n, &s, cx);
                                     if ev.click_count() >= 2 {
                                         if let Some(tb) = this.tabs.get(this.active) {
@@ -9506,13 +11235,10 @@ impl Workspace {
                                     cx.notify();
                                 }
                             }))
-                            // Removing a saved query was possible from nowhere
-                            // at all: the engine has had the method since
-                            // protocol 2 and no control ever called it.
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener({
-                                    let (c, n) = (live.name.clone(), q.name.clone());
+                                    let (c, n) = (cn.clone(), q.name.clone());
                                     move |this, ev: &gpui::MouseDownEvent, _, cx| {
                                         this.open_menu(
                                             crate::menu::Target::Saved {
@@ -9525,27 +11251,36 @@ impl Workspace {
                                         );
                                     }
                                 }),
-                            ),
+                            )
+                            .into_any_element(),
                     );
                 }
-                list = list.child(self.section(self.lang.tr("panel.schema")));
-            }
-            for node in live
-                .nodes
-                .iter()
-                .filter(|n| crate::workspace::node_matches(n, &filter))
-            {
-                list = list.child(self.node_el(&live.name, node, 0, cx));
             }
         }
-        panel.child(list)
+        // THE SCHEMA AS A PICTURE: one row, beside the tree it is a picture of.
+        let id = format!("diag:{cn}");
+        out.push(
+            self.leaf_row(id.clone(), "\u{f0e8}", t.muted(), self.tr("panel.diagram"), 1)
+                .on_click(cx.listener({
+                    let cn = cn.clone();
+                    move |this, _, _, cx| {
+                        this.tree_cursor = Some(id.clone());
+                        this.open_diagram(&cn, cx);
+                    }
+                }))
+                .into_any_element(),
+        );
+        for node in live.nodes.iter().filter(|n| crate::workspace::node_matches(n, filter)) {
+            out.push(self.node_el(&live.name, node, 1, cx));
+        }
+        out
     }
 
     /// One schema node. A branch toggles; a leaf OPENS and runs.
     fn node_el(&self, conn: &str, node: &Node, depth: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = self.t();
         let ms = self.scale;
-        let key = format!("{conn}/{}/{}", node.kind, node.name);
+        let key = crate::workspace::node_key(conn, &node.kind, &node.name, node.schema.as_deref());
         let is_branch = !node.children.is_empty();
         // A table or a collection is a LEAF of the schema and still has an
         // inside: its fields and its indexes. The engine has answered both all
@@ -9572,31 +11307,27 @@ impl Workspace {
             key.clone(),
         );
 
+        let cursor = self.tree_cursor.as_deref() == Some(key.as_str());
         let row = div()
             .id(SharedString::from(key.clone()))
             .flex()
             .items_center()
             .gap_1()
-            .pl(px(ms.gutter() + depth as f32 * ms.indent()))
+            .pl(px(self.tree_pad(depth)))
             .pr_2()
-            .py(px(2.0))
+            .py(px(ms.row_pad()))
             .cursor_pointer()
             .hover(|d| d.bg(t.hover_mark()))
+            .when(cursor, |d| d.bg(t.selected_mark()))
             .child({
                 // A table has TWO things to do: open it, and look inside it.
                 // The row keeps the common one; the arrow is its own target for
                 // the other, so neither can be mistaken for the other.
-                let mark = if is_branch || is_object {
-                    if open { "\u{f0d7}" } else { "\u{f0da}" }
-                } else {
-                    " "
-                };
+                // The same arrow, in the same box, as every other row of the
+                // tree — see `tree_pad`.
                 let plain = div()
-                    .w(px(ms.base()))
                     .flex_none()
-                    .text_size(ms.tiny())
-                    .text_color(t.muted())
-                    .child(SharedString::from(mark));
+                    .child(self.fold_box((is_branch || is_object).then_some(open)));
                 if !is_object {
                     return_plain(plain)
                 } else {
@@ -9610,8 +11341,11 @@ impl Workspace {
                     plain
                         .id(SharedString::from(format!("ar-{key}")))
                         .cursor_pointer()
+                        // The row behind opens the object in a tab; the
+                        // arrow only unfolds it. See `widgets::action`.
+                        .block_mouse_except_scroll()
                         .tooltip(crate::tip::Tip::build(
-                            "Fields and indexes",
+                            self.tr("tip.fields_indexes"),
                             None,
                             self.theme.clone(),
                             self.scale,
@@ -9634,12 +11368,14 @@ impl Workspace {
                 node.name.clone(),
                 ms.body(),
                 t.fg(),
-                (ms.line_w() - 8.0 - depth as f32 * 12.0 - ms.base() * 2.2).max(ms.base() * 3.0),
+                (ms.line_w() - self.tree_pad(depth) - self.caret_w() - ms.base() * 1.5).max(ms.base() * 3.0),
                 format!("nd-{conn}-{}-{}", node.kind, node.name),
             ))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
+                cx.listener(move |this, _, window, cx| {
+                    this.tree_cursor = Some(key_s.clone());
+                    window.focus(&this.tree_focus);
                     if is_branch {
                         if this.open_nodes.contains(&key_s) {
                             this.open_nodes.remove(&key_s);
@@ -9675,7 +11411,7 @@ impl Workspace {
                     let has_ddl = self
                         .live(conn)
                         .and_then(|l| self.meta(&l.driver))
-                        .map_or(false, |m| m.caps.ddl)
+                        .is_some_and(|m| m.caps.ddl)
                         && is_object;
                     move |this, ev: &gpui::MouseDownEvent, _, cx| {
                         // WHERE a new table would go: inside this node when
@@ -9740,7 +11476,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let (t, ms) = (self.t(), self.scale);
-        let pad = 16.0 + depth as f32 * 12.0;
+        // Under the icon of the object it belongs to: that icon stands where
+        // a row one level deeper starts.
+        let pad = self.tree_pad(depth) + self.caret_w() / 2.0 + ms.gutter();
         // A GUIDE down the level, so a long list of fields still says which
         // object it belongs to. A tree indented by whitespace alone is read by
         // counting pixels; a line is read by following it.
@@ -9755,7 +11493,7 @@ impl Workspace {
             .ml(px(pad - gap))
             .pl(px(gap))
             .border_l_1()
-            .border_color(t.divider());
+            .border_color(t.border_subtle());
         // Everything inside is already shifted by the rail, so the rows below
         // are drawn from its edge rather than from the panel's.
         let pad = 0.0f32;
@@ -9767,7 +11505,7 @@ impl Workspace {
                 .child(
                     div()
                         .pl(px(pad))
-                        .py(px(1.0))
+                        .py(px(ms.row_pad()))
                         .child(self.small(self.tr("ui.reading"), t.muted())),
                 )
                 .into_any_element();
@@ -9781,9 +11519,9 @@ impl Workspace {
             let sample = self.node_sample.get(key);
             let basis = match sample {
                 Some(rows) if !rows.is_empty() => {
-                    format!("Fields ({}) \u{b7} types from a sample of {}", cols.len(), rows.len())
+                    self.lang.fill("tree.fields_sampled", &[("n", &cols.len()), ("m", &rows.len())])
                 }
-                _ => format!("Fields ({})", cols.len()),
+                _ => self.lang.fill("tree.fields_n", &[("n", &cols.len())]),
             };
             // A SECTION THAT FOLDS. Thirteen fields above two indexes means
             // the indexes are off the bottom of the panel, and a heading that
@@ -9797,7 +11535,7 @@ impl Workspace {
                     .items_center()
                     .gap_1()
                     .pl(px(pad))
-                    .py(px(1.0))
+                    .py(px(ms.row_pad()))
                     .cursor_pointer()
                     .hover(|d| d.bg(t.hover_mark()))
                     .child(self.caret(fopen))
@@ -9832,7 +11570,7 @@ impl Workspace {
                         .zip(self.node_sample_cols.get(key))
                         .and_then(|(rows, names)| {
                             let i = names.iter().position(|n| n == &c.name)?;
-                            let sum = crate::workspace::column_summary(rows, i, None);
+                            let sum = crate::workspace::column_summary(rows, i, None, "");
                             (sum.present > 0).then_some(sum.kind)
                         })
                 };
@@ -9844,29 +11582,13 @@ impl Workspace {
                         .items_center()
                         .gap_2()
                         .pl(px(pad + 12.0))
-                        .py(px(1.0))
+                        .py(px(ms.row_pad()))
                         .cursor_pointer()
                         .hover(|d| d.bg(t.hover_mark()))
                         // A click puts the NAME where text is being written.
-                        // Details belong on the row, not behind a click, and
-                        // the name is the thing somebody is about to type.
-                        .tooltip(crate::tip::Tip::build(
-                            match shown {
-                                Some(ty) => format!(
-                                    "{} · {ty}{}",
-                                    c.name,
-                                    if c.primary { " · key" } else { "" }
-                                ),
-                                None => format!(
-                                    "{}{}",
-                                    c.name,
-                                    if c.primary { " · key" } else { "" }
-                                ),
-                            },
-                            None,
-                            self.theme.clone(),
-                            self.scale,
-                        ))
+                        // No tooltip on the row: its name, type and key are all
+                        // on the row already, and a card per row followed the
+                        // pointer down the field list covering the next field.
                         // WHAT IT IS, as a mark. The word is still there to
                         // the right; this is the one that can be scanned down
                         // a column of thirteen without reading any of them.
@@ -9898,13 +11620,17 @@ impl Workspace {
                         // tree is a narrow column and `\u{2192} customers.id`
                         // beside every foreign key would push the names out of
                         // it. The arrow says there is one and the tooltip says
-                        // where; the Schema tab spells it out and can be
-                        // clicked.
+                        // where — and a click OPENS the table it points at, as
+                        // the Schema tab's does. An action in the row, so the
+                        // row's own click (insert the name) does not also fire.
                         .when_some(c.references.as_ref(), |d, r| {
+                            let (cn, table, schema) = (conn.to_string(), r.table.clone(), r.schema.clone());
                             d.child(
-                                div()
-                                    .id(SharedString::from(format!("fk-{key}-{}", c.name)))
-                                    .flex_none()
+                                crate::widgets::action(SharedString::from(format!("fk-{key}-{}", c.name)))
+                                    .hover(|d| d.bg(t.hover_mark()))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_object(&cn, &table, schema.as_deref(), "table", cx);
+                                    }))
                                     .text_size(ms.tiny())
                                     .text_color(t.accent())
                                     .tooltip(crate::tip::Tip::build(
@@ -9972,11 +11698,11 @@ impl Workspace {
                     .items_center()
                     .gap_1()
                     .pl(px(pad))
-                    .py(px(1.0))
+                    .py(px(ms.row_pad()))
                     .cursor_pointer()
                     .hover(|d| d.bg(t.hover_mark()))
                     .child(self.caret(iopen))
-                    .child(self.small(format!("Indexes ({})", idx.len()), t.title()))
+                    .child(self.small(self.lang.fill("tree.indexes_n", &[("n", &idx.len())]), t.title()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.shut_groups.remove(&ikey) {
                             this.shut_groups.insert(ikey.clone());
@@ -9986,13 +11712,39 @@ impl Workspace {
                     })),
             );
             for i in idx.iter().filter(|_| iopen) {
+                // RIGHT-CLICK: the same menu the Schema tab gives an index —
+                // the tree showed the index and offered nothing to do with it.
+                let (cn, tbl, sch, idx_name) =
+                    (conn.to_string(), node.name.clone(), node.schema.clone(), i.name.clone());
                 out = out.child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
                         .pl(px(pad + 12.0))
-                        .py(px(1.0))
+                        .py(px(ms.row_pad()))
+                        .hover(|d| d.bg(t.hover_mark()))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                let ops = this.ddl_ops_for(&cn, lode_proto::DdlScope::Index);
+                                if ops.is_empty() {
+                                    return;
+                                }
+                                this.open_menu(
+                                    crate::menu::Target::Field {
+                                        conn: cn.clone(),
+                                        table: tbl.clone(),
+                                        schema: sch.clone(),
+                                        field: idx_name.clone(),
+                                        index: true,
+                                        ops,
+                                    },
+                                    ev.position,
+                                    cx,
+                                );
+                            }),
+                        )
                         // The same as a field's name: it gives way, and the
                         // word beside it does not — `unique` was the thing
                         // being cut off.
@@ -10093,9 +11845,19 @@ impl Workspace {
             // is `SELECT * FROM "shop"."orders" LIMIT 200` — forty characters
             // of punctuation to say "orders". The statement is still on hover,
             // where a long name belongs.
-            let label = match &tab.object {
-                Some((name, _)) => name.clone(),
-                None => tab.title.clone(),
+            // An information tab is named in the window's language, read
+            // every frame: a title written once would stay in the language it
+            // was opened in.
+            let label = match (tab.tool, &tab.object) {
+                (Some(crate::workspace::Tool::Activity), _) => self.tr("rail.activity").to_string(),
+                (Some(crate::workspace::Tool::Instance), _) => self.tr("rail.instance").to_string(),
+                (None, Some((name, _))) => name.clone(),
+                (None, None) => tab.title.clone(),
+            };
+            let tab_glyph = match tab.tool {
+                Some(crate::workspace::Tool::Activity) => Rail::History.glyph(),
+                Some(crate::workspace::Tool::Instance) => Rail::Instance.glyph(),
+                None => DB_GLYPH,
             };
             let mark = crate::workspace::tab_mark(tab.state);
             let mark_colour = match tab.state {
@@ -10112,14 +11874,16 @@ impl Workspace {
                     // TIGHT. Twelve pixels of padding on each side and eight
                     // between the icon and the name is a third of a narrow
                     // tab spent on air, and the air is what the name needed.
-                    .gap_1()
-                    .px_1()
+                    .gap_2()
+                    .px_3()
                     .h_full()
-                    // Gives way as the strip fills, but never below `floor`.
-                    // An EXPLICIT minimum is what lets it shrink at all: a
-                    // flex item's automatic minimum is its content, which is
-                    // the whole title.
-                    .flex_shrink()
+                    // KEEPS ITS WIDTH; the strip scrolls instead. Tabs that gave
+                    // way as the strip filled came out as "question" and
+                    // "system_notificatio" side by side — a row of names cut
+                    // to the same few letters, which is a row nobody can read.
+                    // The title has its own ceiling, so one long statement
+                    // still cannot take the whole strip.
+                    .flex_none()
                     .min_w(px(floor))
                     .overflow_hidden()
                     .cursor_pointer()
@@ -10131,15 +11895,15 @@ impl Workspace {
                     // The chosen tab is marked by an EDGE as well as a fill: on
                     // several palettes `base` and `panel` are a hair apart, and
                     // the fill alone left the strip looking like one block.
-                    .when(on, |d| d.bg(t.base()).border_b_2().border_color(t.accent()))
-                    .when(!on, |d| d.border_b_2().border_color(t.panel()))
+                    .when(on, |d| d.bg(t.base()))
+                    .map(|d| crate::widgets::edge_under(d, t, on))
                     .hover(|d| d.bg(t.hover_mark()))
                     .child(
                         // The tab carries its connection's driver, because tabs
                         // from different connections sit side by side — and in
                         // the same square as every other inline icon, so a row
                         // of tabs does not look like a row of two sizes.
-                        self.icon_inline(DB_GLYPH, t.accent()),
+                        self.icon_inline(tab_glyph, t.accent()),
                     )
                     .children(mark.map(|g| self.icon_inline(g, mark_colour)))
                     .child(
@@ -10169,33 +11933,41 @@ impl Workspace {
                             .truncate()
                             .text_size(ms.body())
                             .text_color(if on { t.fg() } else { t.muted() })
-                            .tooltip(crate::tip::Tip::build(
-                                tab.title.to_string(),
-                                None,
-                                self.theme.clone(),
-                                ms,
-                            ))
+                            // The whole title on hover only when it is CUT: a tip
+                            // repeating a title that is all there popped over the
+                            // toolbar under the strip every time the pointer
+                            // crossed a tab on its way down.
+                            .when(self.cut(&label, ms.body(), ms.base() * 14.0), |d| {
+                                d.tooltip(crate::tip::Tip::build(
+                                    tab.title.to_string(),
+                                    None,
+                                    self.theme.clone(),
+                                    ms,
+                                ))
+                            })
                             .child(SharedString::from(label)),
                     )
                     .child(
-                        div()
-                            .id(SharedString::from(format!("tabx-{}", tab.id)))
-                            // The cross keeps its size while the title gives
-                            // way: a tab that cannot be closed is worse than a
-                            // tab that cannot be read.
-                            .flex_none()
-                            // Shown on the chosen tab and under the pointer. On
-                            // every tab at once it is a row of crosses, and the
-                            // one people press by accident is a neighbour's.
-                            .when(!on, |d| {
-                                d.invisible().group_hover(
-                                    SharedString::from(format!("tab-g-{}", tab.id)),
-                                    |d| d.visible(),
-                                )
-                            })
+                        // An ACTION: the tab under it activates on the
+                        // press, so a cross that let the press through
+                        // switched to a background tab before closing it.
+                        // The cross keeps its size while the title gives
+                        // way: a tab that cannot be closed is worse than a
+                        // tab that cannot be read.
+                        crate::widgets::action(SharedString::from(format!("tabx-{}", tab.id)))
+                            // On EVERY tab, so a background tab can be closed
+                            // without first finding where its cross appears:
+                            // shown dim on those, at full strength on the chosen
+                            // one and under the pointer.
                             .tooltip(self.tip("tip.close_tab", None))
-                            .hover(|d| d.bg(t.hover_mark()))
-                            .child(self.action_tight("\u{f00d}", t.muted()))
+                            // Visible while the pointer is ON it, too. The cross
+                            // blocks the pointer (so a click on it does not also
+                            // switch tabs), and a blocked tab is not a hovered
+                            // tab — so `group_hover` let go the moment the
+                            // pointer reached the cross, and it vanished from
+                            // under it: unreachable on every tab but the chosen one.
+                            .hover(|d| d.visible().bg(t.hover_mark()))
+                            .child(self.close_mark(if on { t.muted() } else { t.disabled() }))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.close_tab(id);
                                 cx.notify();
@@ -10247,6 +12019,28 @@ impl Workspace {
                 .hover(|d| d.bg(t.hover_mark()))
                 .child(self.action_el(glyph, t.muted()))
         };
+        // WHERE IN THE STRIP this is, as a thin bar under it: the arrows say
+        // there is more, the bar says how much and on which side.
+        let strip_w = f32::from(self.tab_scroll.bounds().size.width);
+        let bar = crate::workspace::hbar(strip_w + over, strip_w, f32::from(self.tab_scroll.offset().x));
+        let strip = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(strip)
+            .children(bar.map(|b| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(2.0))
+                    .flex()
+                    .child(div().w(gpui::relative(b.at)).h_full())
+                    .child(div().w(gpui::relative(b.frac)).h_full().bg(Rgba { a: 0.6, ..t.accent() }))
+            }));
         div()
             .flex()
             .items_center()
@@ -10255,7 +12049,7 @@ impl Workspace {
             .flex_none()
             .bg(t.panel())
             .border_b_1()
-            .border_color(t.border())
+            .border_color(t.border_subtle())
             .children((over > 0.5).then(|| {
                 arrow("tabs-left", "\u{f0d9}").on_click(cx.listener(move |this, _, _, cx| {
                     this.scroll_tabs(step);
@@ -10297,7 +12091,7 @@ let mut ask = div()
                 .border_color(t.error())
                 .child(self.small(
                     p.reason.clone().unwrap_or_else(|| {
-                        "this changes stored data".to_string()
+                        self.tr("write.changes_data").to_string()
                     }),
                     t.error(),
                 ))
@@ -10434,7 +12228,10 @@ let mut ask = div()
         // goes on here rather than inside any one of them: a script, a
         // dashboard and a diagram can all be saved under a name, and the one
         // that could not was the one whose view had no row.
-        let other = if tab.board.is_some() {
+        let other = if let Some(tool) = tab.tool {
+            // The window's own information, at the width of a tab.
+            Some(self.tool_el(tool, cx))
+        } else if tab.board.is_some() {
             // A dashboard tab is not a result tab: no statement box, no grid,
             // no row. It draws saved charts on a grid of twelve columns.
             Some(self.board_el(tab, cx))
@@ -10465,37 +12262,25 @@ let mut ask = div()
             (Some(total), _) => format!("{total} {rows_word}"),
             (None, n) => format!("{n} {rows_word} loaded"),
         };
-        let mut sub_row = div().flex().items_center().gap_3();
+        // THE SAME CONTROL AS THE VIEWS beside them: a chip each. They were
+        // bare words next to a row of chips, so one bar held two kinds of
+        // switch that looked like two kinds of thing.
+        let mut sub_row = div().flex().items_center().gap_1();
         let tab_id = tab.id;
         for s in SubTab::all() {
             let on = tab.sub == s;
             let usable = s.implemented();
-            // **They take a click now.** These were bare `div`s with no id and
-            // no handler, so `tab.sub` could only be set by restoring a session
-            // — four words that look like a row of tabs and did nothing at all.
-            // The ones that are not built stay unclickable rather than
-            // switching to an empty view.
+            if !usable {
+                // Laid out but not built: shown, so the row does not rearrange
+                // when it arrives, and off, so it does not look like it works.
+                sub_row = sub_row.child(crate::widgets::btn_off(t, ms, self.tr(s.key()), Btn::Secondary));
+                continue;
+            }
             sub_row = sub_row.child(
-                div()
-                    .id(SharedString::from(format!("sub-{}-{}", tab_id, s.label())))
-                    .when(usable && !on, |d| d.cursor_pointer().hover(|d| d.text_color(t.fg())))
-                    .text_size(ms.small())
-                    .text_color(if on {
-                        t.fg()
-                    } else if usable {
-                        t.muted()
-                    } else {
-                        // Laid out but not built; shown so the row does not
-                        // rearrange when they arrive.
-                        t.disabled()
-                    })
+                chip(t, ms, format!("sub-{}-{}", tab_id, s.label()), self.tr(s.key()), on)
                     // The catalogue's word, not the stored one: `label` is
                     // what goes in the session file and must not move.
-                    .child(self.tr(s.key()))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if !usable {
-                            return;
-                        }
                         if let Some(t) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
                             t.sub = s;
                         }
@@ -10515,7 +12300,7 @@ let mut ask = div()
                 .py_1()
                 .bg(t.panel())
                 .border_b_1()
-                .border_color(t.border())
+                .border_color(t.border_subtle())
                 .child(
                     div()
                         .flex()
@@ -10531,6 +12316,7 @@ let mut ask = div()
                                 .child(SharedString::from(link.glyph))
                         }))
                         .child(self.small(tab.conn_name.clone(), t.muted()))
+                        .children(crate::widgets::env_badge(t, ms, self.env_of(&tab.conn_name)))
                         .child(self.small("›", t.divider()))
                         .child(self.small(tab.title.clone(), t.fg()))
                         .child(self.small(count, t.muted()))
@@ -10544,8 +12330,14 @@ let mut ask = div()
         // ── view switch ─────────────────────────────────────────────────────
         // The sub-tabs belong HERE, next to the views, not pinned to the far
         // corner of the breadcrumbs: they are about the result below them.
-        let mut views = div().flex().items_center().gap_2().px_3().py_1();
-        views = views.child(sub_row).child(self.small("│", t.divider()));
+        // THREE GROUPS, one height: what part of the result (sub-tabs), how it
+        // is shown (views), and what can be done with it (actions, at the
+        // right edge). The actions were link-words of four different weights
+        // run on after the chips, so where the switches ended and the buttons
+        // began was a guess.
+        let mut switch = div().flex().items_center().gap_1();
+        let mut views = div().flex().items_center().gap_1();
+        let mut actions = div().flex().items_center().gap_1();
         for v in [ResultView::Tree, ResultView::Table, ResultView::Json, ResultView::Chart] {
             let on = tab.view == v;
             let tab_id = tab.id;
@@ -10563,10 +12355,10 @@ let mut ask = div()
         // Off, not merely grey: a disabled control that still takes the click
         // looks like one that worked. See `widgets::btn_off`.
         if !running {
-            views = views.child(crate::widgets::btn_off(t, ms, self.tr("result.cancel"), Btn::Quiet));
+            actions = actions.child(crate::widgets::btn_off(t, ms, self.tr("result.cancel"), Btn::Secondary));
         }
         if running {
-            views = views.child(
+            actions = actions.child(
                 btn(t, ms, "cancel", self.tr("result.cancel"), Btn::Danger)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.cancel_active();
@@ -10575,8 +12367,8 @@ let mut ask = div()
             );
         }
         if tab.view == ResultView::Chart {
-            views = views.child(
-                btn(t, ms, "save-chart", self.tr("result.save_chart"), Btn::Link)
+            actions = actions.child(
+                btn(t, ms, "save-chart", self.tr("result.save_chart"), Btn::Secondary)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.save_chart(cx);
                         cx.notify();
@@ -10588,20 +12380,20 @@ let mut ask = div()
         // cannot work: a tab showing a join has nothing to add a row TO, and
         // an off button there would be a question with no answer.
         if tab.object.is_some()
-            && !tab.meta_columns.is_empty()
-            && self.meta(&tab.driver).map_or(false, |m| m.caps.edit)
+            && (!tab.meta_columns.is_empty() || self.insert_as_document(tab))
+            && self.meta(&tab.driver).is_some_and(|m| m.caps.edit)
         {
             let tab_id = tab.id;
-            views = views.child(
-                btn(t, ms, "new-row", self.tr("result.new_row"), Btn::Link).on_click(
+            actions = actions.child(
+                btn(t, ms, "new-row", self.tr("result.new_row"), Btn::Secondary).on_click(
                     cx.listener(move |this, _, _, cx| {
                         this.begin_insert(tab_id, cx);
                     }),
                 ),
             );
         }
-        views = views.child(
-            btn(t, ms, "save-query", self.tr("result.save_query"), Btn::Link)
+        actions = actions.child(
+            btn(t, ms, "save-query", self.tr("result.save_query"), Btn::Secondary)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.save_query(cx);
                     cx.notify();
@@ -10612,17 +12404,39 @@ let mut ask = div()
         // border colour it simply vanished, and a button that is invisible is
         // not disabled, it is missing.
         if !has_rows {
-            views = views.child(crate::widgets::btn_off(t, ms, self.tr("result.export"), Btn::Quiet));
+            actions = actions.child(crate::widgets::btn_off(t, ms, self.tr("result.export"), Btn::Secondary));
         }
         if has_rows {
-            views = views.child(
-                btn(t, ms, "export-toggle", self.tr("result.export"), Btn::Link)
+            actions = actions.child(
+                btn(t, ms, "export-toggle", self.tr("result.export"), Btn::Secondary)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.export_open = !this.export_open;
                         cx.notify();
                     })),
             );
         }
+        // TWO GROUPS, and they look like two. The first says WHAT is asked —
+        // documents, schema, a pipeline, the builder — and the second HOW the
+        // answer is shown. Side by side with a hairline between them they read
+        // as one row of eight choices; each in a frame of its own, with room
+        // between the frames, they read as the two questions they are.
+        let group = |inner: gpui::Div| {
+            inner
+                .p(px(2.0))
+                .gap(px(2.0))
+                .border_1()
+                .border_color(t.border_subtle())
+        };
+        switch = switch.gap_4().child(group(sub_row)).child(group(views));
+        let views = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_3()
+            .py_1()
+            .child(switch)
+            .child(actions);
         body = body.child(views);
         body = body.child(self.query_bar(tab, cx));
         if self.export_open {
@@ -10652,12 +12466,12 @@ let mut ask = div()
                 .p_2()
                 .border_1()
                 .border_color(t.warning())
-                .child(self.small(format!("{n} statements in this editor"), t.warning()));
+                .child(self.small(self.lang.fill("multi.n_here", &[("n", &n)]), t.warning()));
             for line in preview {
                 card = card.child(self.small(line, t.fg()));
             }
             if more > 0 {
-                card = card.child(self.small(format!("\u{2026} and {more} more"), t.muted()));
+                card = card.child(self.small(self.lang.fill("multi.and_more", &[("n", &more)]), t.muted()));
             }
             card = card
                 .child(self.small(
@@ -10669,7 +12483,7 @@ let mut ask = div()
                         .flex()
                         .gap_2()
                         .child(
-                            btn(t, ms, "multi-run", format!("run all {n}"), Btn::Danger).on_click(
+                            btn(t, ms, "multi-run", self.lang.fill("multi.run_all", &[("n", &n)]), Btn::Danger).on_click(
                                 cx.listener(|this, _, _, cx| {
                                     if let Some(m) = this.multi.as_mut() {
                                         m.asked = true;
@@ -10753,6 +12567,13 @@ let mut ask = div()
                                             this.tabs.iter_mut().find(|t| t.id == id)
                                         {
                                             tab.confirm = None;
+                                        }
+                                        // A step of a multi-statement run that
+                                        // is declined ends the run — left set,
+                                        // it waited for a statement that would
+                                        // never run.
+                                        if this.multi.as_ref().is_some_and(|m| m.waiting == Some(id)) {
+                                            this.multi_done(id, false, cx);
                                         }
                                         cx.notify();
                                     })),
@@ -10843,11 +12664,6 @@ let mut ask = div()
         body.into_any_element()
     }
 
-    /// The result as bars.
-    ///
-    /// Drawn from the ROWS, not from the declared column types: a driver that
-    /// declares nothing — sqlite usually does — would otherwise never be
-    /// chartable, and a column declared INTEGER can still arrive holding text.
     // ── the dashboard canvas ─────────────────────────────────────────────────
 
     /// A board: a toolbar, a time range, and tiles on a grid of twelve columns.
@@ -10876,18 +12692,16 @@ let mut ask = div()
         let mut head = div().flex().items_center().gap_2().px_2().py_1();
         head = head.child(self.small(
             if d.waiting > 0 {
-                format!("{} of {} tables\u{2026}", d.tables.len(), d.tables.len() + d.waiting)
+                self.lang.fill("diagram.loading", &[("n", &d.tables.len()), ("total", &(d.tables.len() + d.waiting))])
             } else if d.total > d.tables.len() {
                 // SAID, not hidden: a diagram that quietly shows forty of four
                 // hundred tables is a diagram that lies about the schema.
-                format!(
-                    "{} tables \u{2014} the first {} of {}",
-                    d.tables.len(),
-                    crate::workspace::DIAGRAM_MAX,
-                    d.total
+                self.lang.fill(
+                    "diagram.capped",
+                    &[("n", &d.tables.len()), ("max", &crate::workspace::DIAGRAM_MAX), ("total", &d.total)],
                 )
             } else {
-                format!("{} tables", d.tables.len())
+                self.lang.fill("diagram.tables", &[("n", &d.tables.len())])
             },
             if d.total > d.tables.len() && d.waiting == 0 { t.warning() } else { t.muted() },
         ));
@@ -10926,7 +12740,7 @@ let mut ask = div()
                         // Back to the computed places: a picture dragged into
                         // a mess needs a way back that is not closing the tab.
                         for tb in dd.tables.iter_mut() {
-                            tb.at = (0.0, 0.0);
+                            tb.at = None;
                         }
                     }
                     cx.notify();
@@ -10978,24 +12792,29 @@ let mut ask = div()
             .tables
             .iter()
             .map(|tb| {
-                (tb.name.clone(), crate::diagram::box_h(shown_of(tb).len(), line_h, head_h))
+                (tb.id.clone(), crate::diagram::box_h(shown_of(tb).len(), line_h, head_h))
             })
             .collect();
-        let computed = crate::diagram::place(&d.tables, &layers, |tb| {
-            heights.get(&tb.name).copied().unwrap_or(head_h)
-        });
+        // THE ROOM there is to go down before going on in the next column:
+        // what the canvas measured last frame, or the window's height less
+        // the bars above and below it on the first.
+        let z0 = d.zoom.max(0.01);
+        let measured = f32::from(self.diag_scroll.bounds().size.height);
+        let room = if measured > 1.0 { measured } else { self.view_h - ms.base() * 8.0 };
+        let computed = crate::diagram::place_in(
+            &d.tables,
+            &layers,
+            |tb| heights.get(&tb.id).copied().unwrap_or(head_h),
+            ((room - ms.base() * 2.0) / z0).max(head_h * 2.0),
+        );
         // A box that has been DRAGGED keeps where it was put; everything else
         // sits where the layout says.
         let places: std::collections::BTreeMap<String, (f32, f32)> = d
             .tables
             .iter()
             .map(|tb| {
-                let at = if tb.at == (0.0, 0.0) {
-                    computed.get(&tb.name).copied().unwrap_or((0.0, 0.0))
-                } else {
-                    tb.at
-                };
-                (tb.name.clone(), at)
+                let at = tb.at.unwrap_or_else(|| computed.get(&tb.id).copied().unwrap_or((0.0, 0.0)));
+                (tb.id.clone(), at)
             })
             .collect();
         let (w, h) = crate::diagram::extent(&places, &heights);
@@ -11052,7 +12871,7 @@ let mut ask = div()
             .h(px(h * z + crate::diagram::GAP_Y))
             .child(canvas.absolute().size_full());
         for tb in &d.tables {
-            let (x, y) = places.get(&tb.name).copied().unwrap_or((0.0, 0.0));
+            let (x, y) = places.get(&tb.id).copied().unwrap_or((0.0, 0.0));
             let cols = shown_of(tb);
             let hidden = tb.columns.len() - cols.len();
             let mut card = div()
@@ -11061,7 +12880,7 @@ let mut ask = div()
                 .w(px(crate::diagram::BOX_W * z))
                 .bg(t.panel())
                 .border_1()
-                .border_color(t.border())
+                .border_color(t.border_subtle())
                 .child(
                     div()
                         .px_1()
@@ -11100,14 +12919,14 @@ let mut ask = div()
                         .px_1()
                         .text_size(ms.tiny() * z)
                         .text_color(t.muted())
-                        .child(SharedString::from(format!("+{hidden} more"))),
+                        .child(SharedString::from(self.lang.fill("diagram.more", &[("n", &hidden)]))),
                 );
             }
-            let (name, cn) = (tb.name.clone(), conn.clone());
+            let (name, cn) = (tb.id.clone(), conn.clone());
             let (dname, dschema) = (tb.name.clone(), tb.schema.clone());
             canvas_el = canvas_el.child(
                 div()
-                    .id(SharedString::from(format!("dbox-{tab_id}-{}", tb.name)))
+                    .id(SharedString::from(format!("dbox-{tab_id}-{}", tb.id)))
                     .absolute()
                     .left(px(x * z))
                     .top(px(y * z))
@@ -11144,22 +12963,34 @@ let mut ask = div()
             );
         }
 
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .child(head)
-            .child(
+        // Sideways, a thin bar for where the view is: at 150% the picture is
+        // wider than the window, and nothing said so.
+        let shown_w = f32::from(self.diag_scroll.bounds().size.width);
+        let over_w = f32::from(self.diag_scroll.max_offset().width);
+        let hbar = crate::workspace::hbar(shown_w + over_w, shown_w, f32::from(self.diag_scroll.offset().x))
+            .map(|b| {
                 div()
+                    .flex()
+                    .flex_none()
+                    .h(px(ms.hbar_h()))
+                    .mr(px(ms.edge_gap()))
+                    .bg(t.border_subtle())
+                    .child(div().w(gpui::relative(b.at)).h_full())
+                    .child(div().w(gpui::relative(b.frac)).h_full().bg(Rgba { a: 0.6, ..t.accent() }))
+            });
+        let scroller = div()
                     .id(SharedString::from(format!("dcanvas-{tab_id}")))
+                    .track_scroll(&self.diag_scroll)
                     .flex_1()
                     .min_h_0()
+                    .w_full()
                     .overflow_scroll()
                     .p_2()
-                    // The drag is followed HERE rather than on the box, so a
-                    // pointer that outran the box still moves it — which at a
-                    // fast drag is most of the time.
-                    .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
+                    // The drag is followed by the WINDOW rather than by the
+                    // box, so a pointer that outran the box still moves it —
+                    // which at a fast drag is most of the time — and a release
+                    // outside the canvas still ends it, which it did not.
+                    .child(crate::widgets::follow_pointer(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
                         let Some(dd) = this
                             .tabs
                             .iter_mut()
@@ -11171,22 +13002,26 @@ let mut ask = div()
                         let Some((name, px0, py0)) = dd.drag.clone() else { return };
                         let (nx, ny) = (f32::from(ev.position.x), f32::from(ev.position.y));
                         let zoom = dd.zoom.max(0.01);
-                        let at = places.get(&name).copied().unwrap_or((0.0, 0.0));
-                        if let Some(tb) = dd.tables.iter_mut().find(|x| x.name == name) {
+                        if let Some(tb) = dd.tables.iter_mut().find(|x| x.id == name) {
+                            // From where the box IS, once it has moved, not
+                            // from where it was when the frame was drawn:
+                            // several moves arrive between two frames, and
+                            // each one started again from the drawn place and
+                            // kept only its own step — so a fast drag lost
+                            // most of its distance.
+                            let at = tb.at.unwrap_or_else(|| places.get(&name).copied().unwrap_or((0.0, 0.0)));
                             // In DIAGRAM coordinates, which is what `at`
                             // holds: dividing by the zoom is what makes a drag
                             // at 50% move the box by what the pointer did
                             // rather than by twice it.
-                            tb.at = (
+                            tb.at = Some((
                                 (at.0 + (nx - px0) / zoom).max(0.0),
                                 (at.1 + (ny - py0) / zoom).max(0.0),
-                            );
+                            ));
                         }
                         dd.drag = Some((name, nx, ny));
                         cx.notify();
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Left,
+                    }),
                         cx.listener(move |this, _, _, cx| {
                             if let Some(dd) = this
                                 .tabs
@@ -11198,9 +13033,16 @@ let mut ask = div()
                             }
                             cx.notify();
                         }),
-                    )
-                    .child(canvas_el),
-            )
+                    ))
+                    .child(canvas_el);
+        let body = self.scrolled_y(&self.diag_scroll.clone(), "diagram", scroller.into_any_element(), cx);
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(head)
+            .child(div().flex_1().min_h_0().child(body))
+            .children(hbar)
             .into_any_element()
     }
 
@@ -11230,7 +13072,7 @@ let mut ask = div()
             .collect::<Vec<_>>()
             .join("\n");
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.toast(format!("{} reference(s) copied", edges.len()), false);
+        self.toast(self.lang.fill("toast.refs_copied", &[("n", &edges.len())]), false);
     }
 
     /// A script tab: the body above, what it printed below.
@@ -11295,7 +13137,7 @@ let mut ask = div()
         }
 
         let mut out = crate::widgets::scroll(SharedString::from(format!("sc-out-{tab_id}")))
-            .outer(|d| d.px_2().border_t_1().border_color(t.border()));
+            .outer(|d| d.px_2().border_t_1().border_color(t.border_subtle()));
         if sc.out.is_empty() && !running {
             out = out.child(self.small(
                 if sc.ended.is_some() {
@@ -11344,7 +13186,7 @@ let mut ask = div()
             .py_1()
             .bg(t.panel())
             .border_b_1()
-            .border_color(t.border())
+            .border_color(t.border_subtle())
             ;
         let editing = b.editing;
         // A board that has never been saved has no name, and the box is the
@@ -11358,7 +13200,7 @@ let mut ask = div()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let n = this.board_name.read(cx).text().trim().to_string();
                             if n.is_empty() {
-                                this.toast("a dashboard needs a name", true);
+                                this.toast(this.tr("toast.board_needs_name"), true);
                                 return;
                             }
                             if let Some(bd) = this.board_mut(tab_id) {
@@ -11413,7 +13255,7 @@ let mut ask = div()
         top = top
             .child(div().flex_1())
             .child(
-                btn(t, ms, "board-refresh", format!("\u{f021}  {}", self.tr("result.refresh")), Btn::Link)
+                self.btn_icon("board-refresh", "\u{f021}", self.tr("result.refresh"), Btn::Link)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.run_board(tab_id);
                         cx.notify();
@@ -11516,7 +13358,7 @@ let mut ask = div()
                 .count();
             if missed > 0 {
                 timebar = timebar.child(self.small(
-                    format!("{missed} chart(s) are NOT time-filtered — their statement has no {{{{time}}}} in it"),
+                    self.lang.fill("board.not_time_filtered", &[("n", &missed)]),
                     t.warning(),
                 ));
             }
@@ -11537,9 +13379,9 @@ let mut ask = div()
                         .bg(t.raised())
                         .child(self.small(
                             match tile.kind {
-                                TileKind::Chart => format!("chart tile \u{2014} {}", tile.chart),
-                                TileKind::Divider => "divider".to_string(),
-                                TileKind::Text => "text tile".to_string(),
+                                TileKind::Chart => self.lang.fill("board.chart_tile", &[("name", &tile.chart)]),
+                                TileKind::Divider => self.tr("board.divider_tile").to_string(),
+                                TileKind::Text => self.tr("board.text_tile").to_string(),
                             },
                             t.muted(),
                         ));
@@ -11597,7 +13439,9 @@ let mut ask = div()
             }
         }
 
-        let mut canvas = div().relative().w_full().p_2();
+        // As tall as the tiles reach: see `board::rows_used`.
+        let reach = board::rows_used(&b.dash.tiles) as f32 * row_h;
+        let mut canvas = div().relative().w_full().flex_none().min_h(px(reach)).p_2();
         if b.dash.tiles.is_empty() {
             canvas = canvas.child(
                 div().p_3().child(self.small(
@@ -11623,7 +13467,7 @@ let mut ask = div()
                     .child(self.small(stale.clone(), t.warning())),
             );
         }
-        out.child(div().id("board-canvas").flex_1().overflow_y_scroll().child(canvas))
+        out.child(div().id("board-canvas").flex_1().min_h_0().overflow_y_scroll().child(canvas))
             .into_any_element()
     }
 
@@ -11665,7 +13509,7 @@ let mut ask = div()
             .overflow_hidden()
             .bg(t.panel())
             .border_1()
-            .border_color(if selected { t.accent() } else { t.border() });
+            .border_color(if selected { t.accent() } else { t.border_subtle() });
 
         match tile.kind {
             TileKind::Divider => {
@@ -11748,7 +13592,7 @@ let mut ask = div()
                     .find(|c| c.name == tile.chart)
                     .map(|c| crate::chart::Kind::from_key(&c.kind))
                     .unwrap_or_default();
-                inner = inner.child(head).child(self.tile_chart_el(pane, kind, ms, &t));
+                inner = inner.child(head).child(self.tile_chart_el(pane, kind, ms, t));
             }
         }
 
@@ -11769,8 +13613,10 @@ let mut ask = div()
                 // The resize grip, in the corner, and OUTSIDE the move handler
                 // so a drag that starts on it resizes instead of moving.
                 .child(
-                    div()
-                        .id(SharedString::from(format!("grip-{tab_id}-{i}")))
+                    // An action as well: the tile's own press starts a
+                    // MOVE, and both handlers used to run.
+                    crate::widgets::action(SharedString::from(format!("grip-{tab_id}-{i}")))
+                        .cursor(gpui::CursorStyle::ResizeUpLeftDownRight)
                         .absolute()
                         .right(px(ms.gutter()))
                         .bottom(px(ms.gutter()))
@@ -11835,12 +13681,15 @@ let mut ask = div()
                 return div()
                     .flex_1()
                     .p_2()
-                    .child(self.small(why, t.muted()))
+                    .child(self.small(self.lang.say(&why), t.muted()))
                     .into_any_element()
             }
         };
         let col = shape.values[0];
-        let (lo, hi) = value_range(&pane.rows, col);
+        // The engine's word for the column, so numbers that came as text
+        // (Postgres) are numbers here too. See `numeric_of`.
+        let ck = pane.columns.get(col).map(|c| c.kind.as_str()).unwrap_or("");
+        let (lo, hi) = value_range(&pane.rows, col, ck);
         // A TILE is a few centimetres tall, so it gets the shape and nothing
         // else: no axis labels, no ticks, no hover. Those need room, and a
         // ruler drawn in a space too small to read it is just noise over the
@@ -11849,15 +13698,14 @@ let mut ask = div()
             let values: Vec<Option<f64>> = pane
                 .rows
                 .iter()
-                .map(|r| r.get(col).and_then(|x| x.as_f64()))
+                .map(|r| r.get(col).and_then(|x| crate::workspace::numeric_of(x, ck)))
                 .collect();
             return self.spark_el(values, kind, lo, hi, t);
         }
-        let span = hi - lo;
-        let mut bars = div().flex().flex_col().flex_1().overflow_hidden().px_2().py_1().gap(px(1.0));
+        let mut bars = div().flex().flex_col().flex_1().overflow_hidden().px_2().py_1().gap(px(2.0));
         for r in 0..pane.rows.len().min(24) {
-            let v = pane.rows.get(r).and_then(|row| row.get(col)).and_then(|x| x.as_f64());
-            let frac = v.map(|n| ((n - lo) / span).clamp(0.0, 1.0)).unwrap_or(0.0);
+            let v = pane.rows.get(r).and_then(|row| row.get(col)).and_then(|x| crate::workspace::numeric_of(x, ck));
+            let (start, len) = v.map(|n| crate::chart::bar_span(n, lo, hi)).unwrap_or((0.0, 0.0));
             bars = bars.child(
                 div()
                     .flex()
@@ -11871,12 +13719,18 @@ let mut ask = div()
                         ms.base() * 6.0,
                     ))
                     .child(
-                        div().flex_1().h_full().child(
-                            div()
-                                .h_full()
-                                .w(gpui::relative(frac as f32))
-                                .bg(if v.is_some() { t.accent() } else { t.panel() }),
-                        ),
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .child(div().h_full().flex_none().w(gpui::relative(start)))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .flex_none()
+                                    .w(gpui::relative(len))
+                                    .bg(if v.is_some() { t.accent() } else { t.panel() }),
+                            ),
                     ),
             );
         }
@@ -11897,7 +13751,7 @@ let mut ask = div()
                     .items_center()
                     .justify_center()
                     .gap_1()
-                    .child(div().text_color(t.muted()).child(SharedString::from(why)))
+                    .child(div().text_color(t.muted()).child(SharedString::from(self.lang.say(&why))))
                     .child(self.small(
                         self.tr("chart.needs"),
                         t.muted(),
@@ -11957,7 +13811,8 @@ let mut ask = div()
             }
         }
 
-        let (lo, hi) = value_range(&tab.rows, chosen);
+        let ck = tab.columns.get(chosen).map(|c| c.kind.as_str()).unwrap_or("");
+        let (lo, hi) = value_range(&tab.rows, chosen, ck);
         // Everything but bars is drawn on a canvas: the shapes are lines,
         // areas, points and arcs, and a `div` cannot be any of those.
         if tab.chart_kind != crate::chart::Kind::Bars {
@@ -11969,14 +13824,18 @@ let mut ask = div()
                 .child(self.chart_canvas(tab, &shape, chosen, lo, hi, cx))
                 .into_any_element();
         }
-        let span = hi - lo;
-        let mut bars = div().flex().flex_col().flex_1().overflow_hidden().px_3().py_1().gap(px(2.0));
+        // A SCROLLING column, every loaded row: stopping at forty with no way
+        // to reach the forty-first was a chart of part of the page.
+        let mut bars = crate::widgets::scroll(SharedString::from(format!("bars-{}", tab.id)))
+            .outer(|d| d.px_3().py_1())
+            .rows(|d| d.gap(px(2.0)));
         // Only what fits is drawn, and the count below says how many there are:
         // a chart of two hundred bars three pixels wide is not a chart.
-        let shown = tab.rows.len().min(40);
+        let shown = tab.rows.len();
         for r in 0..shown {
-            let v = tab.rows.get(r).and_then(|row| row.get(chosen)).and_then(|x| x.as_f64());
-            let frac = v.map(|n| ((n - lo) / span).clamp(0.0, 1.0)).unwrap_or(0.0);
+            let v = tab.rows.get(r).and_then(|row| row.get(chosen)).and_then(|x| crate::workspace::numeric_of(x, ck));
+            // From ZERO, either way — see `chart::bar_span`.
+            let (start, len) = v.map(|n| crate::chart::bar_span(n, lo, hi)).unwrap_or((0.0, 0.0));
             let label = bar_label(tab, &shape, r);
             bars = bars.child(
                 div()
@@ -11997,15 +13856,21 @@ let mut ask = div()
                         ),
                     )
                     .child(
-                        div().flex_1().h_full().child(
-                            div()
-                                .h_full()
-                                .w(gpui::relative(frac as f32))
-                                // A missing measurement is drawn as NOTHING, not
-                                // as a bar of zero: "no value" and "zero" are
-                                // different answers.
-                                .bg(if v.is_some() { t.accent() } else { t.panel() }),
-                        ),
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .child(div().h_full().flex_none().w(gpui::relative(start)))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .flex_none()
+                                    .w(gpui::relative(len))
+                                    // A missing measurement is drawn as NOTHING, not
+                                    // as a bar of zero: "no value" and "zero" are
+                                    // different answers.
+                                    .bg(if v.is_some() { t.accent() } else { t.panel() }),
+                            ),
                     )
                     .child(
                         div()
@@ -12020,7 +13885,7 @@ let mut ask = div()
                             .text_color(if v.is_some() { t.fg() } else { t.null_fg() })
                             .when(v.is_none(), |d| d.italic())
                             .child(SharedString::from(match v {
-                                Some(n) => format!("{n}"),
+                                Some(n) => crate::chart::value_label(n),
                                 None => "NULL".into(),
                             })),
                     ),
@@ -12028,11 +13893,9 @@ let mut ask = div()
         }
 
         let footer = self.small(
-            format!(
-                "{}\u{2013}{} of {} loaded row(s) \u{2014} axis from {lo} to {hi}",
-                if shown == 0 { 0 } else { 1 },
-                shown,
-                tab.rows.len()
+            self.lang.fill(
+                "chart.footer",
+                &[("from", &if shown == 0 { 0 } else { 1 }), ("to", &shown), ("n", &tab.rows.len()), ("lo", &lo), ("hi", &hi)],
             ),
             t.muted(),
         );
@@ -12217,21 +14080,21 @@ let mut ask = div()
         // The rows that will be drawn. Sampled, and the LAST one always kept:
         // a line that stops short of the right edge reads as missing data.
         let picked = crate::chart::sample(tab.rows.len(), crate::chart::MAX_POINTS);
+        let ck = tab.columns.get(chosen).map(|c| c.kind.as_str()).unwrap_or("");
         let values: Vec<Option<f64>> = picked
             .iter()
-            .map(|&r| tab.rows.get(r).and_then(|row| row.get(chosen)).and_then(|x| x.as_f64()))
+            .map(|&r| {
+                tab.rows.get(r).and_then(|row| row.get(chosen)).and_then(|x| crate::workspace::numeric_of(x, ck))
+            })
             .collect();
         let labels: Vec<String> =
             picked.iter().map(|&r| crate::workspace::bar_label(tab, shape, r)).collect();
 
-        // The AXIS. From zero where the values are all positive, because a bar
-        // or an area that does not start at zero overstates every difference
-        // in it; from `lo` otherwise, where zero is not on the picture at all.
-        let (axis_lo, axis_hi) = if lo >= 0.0 && kind != crate::chart::Kind::Scatter {
-            (0.0, hi.max(0.0))
-        } else {
-            (lo, hi)
-        };
+        // The AXIS. From zero for an AREA, whose size is the reading; over
+        // the data's own range for a line or a scatter, whose position and
+        // slope are. See `chart::axis_range`.
+        let _ = (lo, hi);
+        let (axis_lo, axis_hi) = crate::chart::axis_range(&values, kind == crate::chart::Kind::Area);
         let ticks = crate::chart::axis_ticks(axis_lo, axis_hi, 4);
         let span = if (axis_hi - axis_lo).abs() < f64::EPSILON { 1.0 } else { axis_hi - axis_lo };
 
@@ -12242,8 +14105,18 @@ let mut ask = div()
 
         let (gridc, linec, fillc, dotc) =
             (t.divider(), t.series(0), Theme::mix(t.series(0), t.base(), 0.75), t.series(0));
-        let slice_colors: Vec<gpui::Rgba> = (0..values.len().min(64)).map(|i| t.series(i)).collect();
-        let vals = values.clone();
+        // A PIE is shares of the WHOLE, so it is drawn from every loaded row:
+        // a sample of two thousand gave the shares of the sample.
+        let vals: Vec<Option<f64>> = if kind == crate::chart::Kind::Pie {
+            tab.rows
+                .iter()
+                .map(|row| row.get(chosen).and_then(|x| crate::workspace::numeric_of(x, ck)))
+                .collect()
+        } else {
+            values.clone()
+        };
+        let palette: Vec<gpui::Rgba> = (0..6).map(|i| t.series(i)).collect();
+        let slices_n = vals.len();
         let tickv = ticks.clone();
         let canvas = gpui::canvas(
             move |_bounds, _window, _cx| {},
@@ -12256,8 +14129,9 @@ let mut ask = div()
                 let y0 = f32::from(bounds.origin.y);
                 let y_of = |v: f64| y0 + h - ((v - axis_lo) / span * h as f64) as f32;
 
-                // The GRID, so a value can be read off the picture at all.
-                for tv in &tickv {
+                // The GRID, so a value can be read off the picture at all —
+                // and not under a pie, which has no axis to read.
+                for tv in tickv.iter().filter(|_| kind != crate::chart::Kind::Pie) {
                     let y = y_of(*tv);
                     if y < y0 - 1.0 || y > y0 + h + 1.0 {
                         continue;
@@ -12283,8 +14157,8 @@ let mut ask = div()
                         if *sweep <= 0.0 {
                             continue;
                         }
-                        let colour = slice_colors
-                            .get(i % slice_colors.len().max(1))
+                        let colour = palette
+                            .get(crate::chart::slice_colour(i, slices_n, palette.len()))
                             .copied()
                             .unwrap_or(linec);
                         let mut pb = gpui::PathBuilder::fill();
@@ -12410,13 +14284,15 @@ let mut ask = div()
         // the canvas would need the text system and a shaped line per tick,
         // and these are four labels in a fixed place.
         let mut axis = div().flex().flex_col().justify_between().w(px(ms.base() * 4.0)).flex_none();
-        for tv in ticks.iter().rev() {
+        // No ruler beside a pie: there is nothing on it to measure.
+        let tick_words = if kind == crate::chart::Kind::Pie { Vec::new() } else { crate::chart::tick_labels(&ticks) };
+        for word in tick_words.into_iter().rev() {
             axis = axis.child(
                 div()
                     .text_size(ms.tiny())
                     .text_color(t.muted())
                     .text_right()
-                    .child(SharedString::from(crate::chart::tick_label(*tv))),
+                    .child(SharedString::from(word)),
             );
         }
 
@@ -12437,7 +14313,12 @@ let mut ask = div()
             .relative()
             .child(canvas.size_full())
             // The nearest point to the pointer, by x. See `chart::nearest`.
+            // Not on a pie, where x says nothing about which slice is under
+            // the pointer and the hover named a different one.
             .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
+                if kind == crate::chart::Kind::Pie {
+                    return;
+                }
                 let Some(b) = this.chart_bounds else { return };
                 let rel = f32::from(ev.position.x) - b.0;
                 if let Some(i) = crate::chart::nearest(rel, count, b.1) {
@@ -12483,11 +14364,14 @@ let mut ask = div()
                     .child(self.small(
                         match &hovered {
                             Some(h) => h.clone(),
-                            None => format!(
-                                "{count} point(s) of {} loaded \u{2014} axis from {} to {}",
-                                tab.rows.len(),
-                                crate::chart::tick_label(axis_lo),
-                                crate::chart::tick_label(axis_hi)
+                            None => self.lang.fill(
+                                "chart.points",
+                                &[
+                                    ("count", &count),
+                                    ("rows", &tab.rows.len()),
+                                    ("lo", &crate::chart::tick_label(axis_lo)),
+                                    ("hi", &crate::chart::tick_label(axis_hi)),
+                                ],
                             ),
                         },
                         if hovered.is_some() { t.fg() } else { t.muted() },
@@ -12497,7 +14381,7 @@ let mut ask = div()
                         // quietly shows every tenth row is a chart that lies
                         // about the shape of the data.
                         self.small(
-                            format!("every {}th row", tab.rows.len().div_ceil(count.max(1))),
+                            self.lang.fill("chart.every_nth", &[("n", &tab.rows.len().div_ceil(count.max(1)))]),
                             t.warning(),
                         )
                     })),
@@ -12521,7 +14405,7 @@ let mut ask = div()
         if ops.is_empty() {
             return body
                 .child(self.small(
-                    format!("the {} driver has no builder — its statements are not SQL", tab.driver),
+                    self.lang.fill("builder.none", &[("driver", &tab.driver)]),
                     t.muted(),
                 ))
                 .into_any_element();
@@ -12571,7 +14455,9 @@ let mut ask = div()
 
         // ── conditions ──────────────────────────────────────────────────────
         body = body.child(self.section(&self.tr("ui.where")));
-        for (i, cond) in tab.builder.conds.iter().enumerate() {
+        for cond in tab.builder.conds.iter() {
+            // By ID, every key and every handler here: see `Cond::id`.
+            let i = cond.id;
             let mut row = div().flex().items_center().gap_2();
             // column
             let cur = cond.col.clone();
@@ -12584,16 +14470,27 @@ let mut ask = div()
                     .text_size(ms.small())
                     .text_color(t.fg())
                     .border_1()
-                    .border_color(t.border())
+                    .border_color(t.border_subtle())
                     .child(SharedString::from(if cur.is_empty() {
-                        "pick a column".to_string()
+                        self.tr("builder.pick_column").to_string()
                     } else {
                         cur
                     }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.cycle_cond_column(tab_id, i);
-                        this.sync_builder(tab_id, cx);
-                        cx.notify();
+                    // A LIST to pick from, where the pointer is — see
+                    // `Target::CondColumn`. With no columns known yet there is
+                    // nothing to list, and the chip does nothing.
+                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                        let columns: Vec<String> = this
+                            .tabs
+                            .iter()
+                            .find(|x| x.id == tab_id)
+                            .map(|x| x.meta_columns.iter().map(|c| c.name.clone()).collect())
+                            .unwrap_or_default();
+                        if columns.is_empty() {
+                            return;
+                        }
+                        let target = crate::menu::Target::CondColumn { tab: tab_id, cond: i, columns };
+                        this.open_menu(target, ev.position(), cx);
                     })),
             );
             // operator
@@ -12607,7 +14504,7 @@ let mut ask = div()
                     .text_size(ms.small())
                     .text_color(t.accent())
                     .border_1()
-                    .border_color(t.border())
+                    .border_color(t.border_subtle())
                     .child(SharedString::from(label))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let n = this
@@ -12616,7 +14513,7 @@ let mut ask = div()
                             .unwrap_or(1)
                             .max(1);
                         if let Some(tb) = this.tabs.iter_mut().find(|x| x.id == tab_id) {
-                            if let Some(c) = tb.builder.conds.get_mut(i) {
+                            if let Some(c) = tb.builder.cond_mut(i) {
                                 c.op = (c.op + 1) % n;
                             }
                         }
@@ -12625,7 +14522,7 @@ let mut ask = div()
                     })),
             );
             // value, only where the operator takes one
-            if ops.get(cond.op).map_or(true, |o| o.takes_value()) {
+            if ops.get(cond.op).is_none_or(|o| o.takes_value()) {
                 if let Some(input) = self.inputs.get(&(tab_id, format!("b:{i}"))) {
                     row = row.child(div().w(px(ms.base() * 17.0)).child(self.field(ms.small(), input.clone())));
                 }
@@ -12642,10 +14539,9 @@ let mut ask = div()
                                                             .child(self.action_el("\u{f00d}", t.muted()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(tb) = this.tabs.iter_mut().find(|x| x.id == tab_id) {
-                            if i < tb.builder.conds.len() {
-                                tb.builder.conds.remove(i);
-                            }
+                            tb.builder.remove(i);
                         }
+                        this.inputs.remove(&(tab_id, format!("b:{i}")));
                         this.sync_builder(tab_id, cx);
                         cx.notify();
                     })),
@@ -12675,7 +14571,7 @@ let mut ask = div()
                 .text_size(ms.small())
                 .text_color(t.fg())
                 .border_1()
-                .border_color(t.border())
+                .border_color(t.border_subtle())
                 .child(SharedString::from(order_label))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.cycle_order(tab_id);
@@ -12792,9 +14688,9 @@ let mut ask = div()
         let keyed = tab.meta_columns.iter().any(|c| c.primary);
         body = body.child(self.small(
             if keyed {
-                "a row here can be addressed exactly, so it can be edited".to_string()
+                self.tr("detail.editable").to_string()
             } else {
-                "no key: a row here cannot be addressed exactly, so it is not editable".to_string()
+                self.tr("detail.not_editable").to_string()
             },
             if keyed { t.muted() } else { t.error() },
         ));
@@ -12894,7 +14790,7 @@ let mut ask = div()
             .h_full()
             .bg(t.panel())
             .border_l_1()
-            .border_color(t.border())
+            .border_color(t.border_subtle())
             .overflow_hidden();
 
         panel = panel.child(
@@ -12909,7 +14805,7 @@ let mut ask = div()
                     div()
                         .text_size(ms.small())
                         .text_color(t.header_fg())
-                        .child(SharedString::from(format!("Row {}", tab.from + i + 1))),
+                        .child(SharedString::from(self.lang.fill("detail.row_n", &[("n", &(tab.from + i + 1))]))),
                 )
                 .child(
                     div()
@@ -12929,7 +14825,7 @@ let mut ask = div()
         );
 
         let tab_id = tab.id;
-        let editable = self.meta(&tab.driver).map_or(false, |m| m.caps.edit);
+        let editable = self.meta(&tab.driver).is_some_and(|m| m.caps.edit);
         let mut fields = div().flex().flex_col().flex_1().overflow_hidden().py_1();
         for (ci, c) in tab.columns.iter().enumerate() {
             let v = row.get(ci).unwrap_or(&serde_json::Value::Null);
@@ -12942,10 +14838,10 @@ let mut ask = div()
                 .flex()
                 .items_center()
                 .gap_2()
-                .child(self.small(c.name.clone(), t.header_fg()))
+                .child(self.small(c.name.clone(), t.field_name()))
                 .child(self.small(
                     crate::workspace::type_badge(v, Some(&c.type_name)),
-                    t.muted(),
+                    t.badge(crate::workspace::type_badge(v, Some(&c.type_name))),
                 ))
                 // A key column says so. It is why it cannot be edited, and
                 // saying it here is cheaper than a refusal later.
@@ -12976,7 +14872,7 @@ let mut ask = div()
             };
 
             fields = fields.child(
-                div().flex().flex_col().px_3().py(px(2.0)).child(label).child(value),
+                div().flex().flex_col().px_3().py(px(ms.row_pad())).child(label).child(value),
             );
         }
         panel = panel.child(fields);
@@ -12984,7 +14880,7 @@ let mut ask = div()
 
         // Copy as Query. See `copy_as_select` for why the client is allowed to
         // write SQL here: this goes to a person, not to a database.
-        let sql = self.meta(&tab.driver).map_or(false, |m| m.caps.sql);
+        let sql = self.meta(&tab.driver).is_some_and(|m| m.caps.sql);
         let mut foot = div()
             .flex()
             .items_center()
@@ -12992,7 +14888,7 @@ let mut ask = div()
             .px_3()
             .py_1()
             .border_t_1()
-            .border_color(t.border());
+            .border_color(t.border_subtle());
         if sql {
             foot = foot
                 .child(
@@ -13045,7 +14941,7 @@ let mut ask = div()
             .py_1()
             .bg(t.panel())
             .border_b_1()
-            .border_color(t.border());
+            .border_color(t.border_subtle());
 
         if structured {
             for f in &meta.unwrap().query_form {
@@ -13069,7 +14965,7 @@ let mut ask = div()
                     div()
                         .w_full()
                         .border_1()
-                        .border_color(t.border())
+                        .border_color(t.border_subtle())
                         .text_size(ms.small())
                         .child(ed.clone()),
                 );
@@ -13091,7 +14987,7 @@ let mut ask = div()
             .py_1()
             .bg(t.panel())
             .border_b_1()
-            .border_color(t.border());
+            .border_color(t.border_subtle());
         let has_narrow = !browse.is_empty();
         for f in &browse {
             let Some(input) = self.inputs.get(&(tab_id, format!("browse:{}", f.key))) else {
@@ -13145,7 +15041,7 @@ let mut ask = div()
                     Some(crate::widgets::btn_off(t, ms, "◀", Btn::Quiet).into_any_element())
                 })
                 .child(self.small(
-                    format!("{}–{}", tab.from + 1, tab.from + tab.rows.len()),
+                    crate::workspace::page_range(tab.from, tab.rows.len()),
                     t.muted(),
                 ))
                 .children(if can_next {
@@ -13187,9 +15083,9 @@ let mut ask = div()
             .py_1()
             .bg(t.panel())
             .border_b_1()
-            .border_color(t.border())
+            .border_color(t.border_subtle())
             .child(self.small(
-                format!("Export {} loaded row(s) as", tab.rows.len()),
+                self.lang.fill("export.n_as", &[("n", &tab.rows.len())]),
                 t.muted(),
             ));
 
@@ -13219,11 +15115,17 @@ let mut ask = div()
                 btn(t, ms, "export-pick", self.tr("form.browse"), Btn::Secondary).on_click(
                     cx.listener(|this, _, _, cx| {
                         let input = this.export_path.clone();
+                        let me = cx.entity().downgrade();
                         crate::form::pick_new_path(
                             input,
-                            |why, cx| {
-                                let _ = cx;
-                                eprintln!("lode: {why}");
+                            this.lang,
+                            // In a toast, not on stderr: a desktop launcher has
+                            // no terminal, and the button did nothing visible.
+                            move |why, cx| {
+                                let _ = me.update(cx, |w: &mut Workspace, cx| {
+                                    w.toast(why, true);
+                                    cx.notify();
+                                });
                             },
                             cx,
                         );
@@ -13283,14 +15185,14 @@ let mut ask = div()
         let total_w: f32 = ms.num_w()
             + cols
                 .iter()
-                .map(|(ci, _)| tab.widths.get(ci).copied().unwrap_or(ms.col_w()) + 3.0)
+                .map(|(ci, _)| tab.widths.get(ci).copied().unwrap_or(ms.col_w()) + crate::widgets::GRIP_W)
                 .sum::<f32>();
         let mut header = div()
             .flex()
             .w_full()
             .bg(t.header_bg())
             .border_b_1()
-            .border_color(t.border())
+            .border_color(t.border_subtle())
             .flex_none()
             .overflow_hidden()
             .child(
@@ -13300,6 +15202,21 @@ let mut ask = div()
                     .px(px(ms.cell_pad()))
                     .child(self.small("#", t.header_fg())),
             );
+        // Each column's SUMMARY, once per frame. It was worked out three times
+        // per column — the header, its tooltip, and the alignment — and each
+        // time over every loaded row.
+        let sums: HashMap<usize, crate::workspace::ColumnSummary> = cols
+            .iter()
+            .map(|(ci, _)| {
+                let declared = tab
+                    .columns
+                    .get(*ci)
+                    .map(|c| c.type_name.as_str())
+                    .filter(|x| !x.trim().is_empty());
+                let kind = tab.columns.get(*ci).map(|c| c.kind.as_str()).unwrap_or("");
+                (*ci, crate::workspace::column_summary(&tab.rows, *ci, declared, kind))
+            })
+            .collect();
         for (ci, name) in &cols {
             let (ci, name) = (*ci, name.clone());
             let arrow = match sort {
@@ -13331,16 +15248,7 @@ let mut ask = div()
                         // out of is shown beside the percentage and never on
                         // its own.
                         let w = tab.widths.get(&ci).copied().unwrap_or(ms.col_w());
-                        let declared = tab
-                            .columns
-                            .get(ci)
-                            .map(|c| c.type_name.clone())
-                            .filter(|s| !s.trim().is_empty());
-                        let sum = crate::workspace::column_summary(
-                            &tab.rows,
-                            ci,
-                            declared.as_deref(),
-                        );
+                        let sum = sums[&ci].clone();
                         let mut head = div().flex().flex_col().w(px(w)).overflow_hidden();
                         head = head.child(
                             div()
@@ -13355,7 +15263,10 @@ let mut ask = div()
                                         .flex_1()
                                         .truncate()
                                         .text_size(ms.small())
-                                        .text_color(t.header_fg())
+                                        // In the KEY colour, as in the tree and
+                                        // the JSON: a column's name is a field's
+                                        // name, and every view says so alike.
+                                        .text_color(t.field_name())
                                         .child(SharedString::from(name.clone())),
                                 )
                                 // The sort arrow, its OWN element. Glued to the
@@ -13405,7 +15316,7 @@ let mut ask = div()
                                         .w(px(w))
                                         .h(px(2.0))
                                         .flex_none()
-                                        .bg(t.border())
+                                        .bg(t.border_subtle())
                                         .child(
                                             div()
                                                 .w(gpui::relative(frac))
@@ -13443,19 +15354,10 @@ let mut ask = div()
                     // does not have to take a line of the grid to be available.
                     .tooltip({
                         let (th, sc) = (self.theme.clone(), self.scale);
-                        let sum = crate::workspace::column_summary(
-                            &tab.rows,
-                            ci,
-                            tab.columns
-                                .get(ci)
-                                .map(|c| c.type_name.as_str())
-                                .filter(|s| !s.trim().is_empty()),
-                        );
-                        let words = format!(
-                            "{name} — {} · {}% of {} row(s) have it",
-                            sum.kind,
-                            sum.percent(),
-                            sum.total
+                        let sum = sums[&ci].clone();
+                        let words = self.lang.fill(
+                            "grid.col_summary",
+                            &[("name", &name), ("kind", &sum.kind), ("pct", &sum.percent()), ("total", &sum.total)],
                         );
                         crate::tip::Tip::build(words, None, th, sc)
                     })
@@ -13468,16 +15370,9 @@ let mut ask = div()
             // so that dragging never sorts: a click that moved is not a click.
             let start_w = tab.widths.get(&ci).copied().unwrap_or(ms.col_w());
             header = header.child(
-                div()
-                    .id(SharedString::from(format!("grip-{tab_id}-{ci}")))
-                    .w(px(3.0))
-                    .h_full()
-                    // A grip is something to aim a pointer at, so it uses the
-                    // visible `divider` rather than the box-edge `border`,
-                    // which vanishes into the base on half the palettes.
-                    .bg(t.divider())
-                    .hover(|d| d.bg(t.accent()))
-                    .cursor_col_resize()
+                // The seam between two columns: one hairline, the accent
+                // under the pointer. See `widgets::grip`.
+                crate::widgets::grip(t, format!("grip-{tab_id}-{ci}"), true)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
@@ -13488,7 +15383,10 @@ let mut ask = div()
             );
         }
 
-        let rows: Vec<Vec<Value>> = tab.rows.clone();
+        // The ROWS are not copied for the list: it reads them from the
+        // workspace, for the rows on screen only. A copy of every loaded row
+        // was made on every frame for a list that draws thirty of them.
+        let row_count = tab.rows.len();
         let first = tab.from;
         let (num_fg, null_fg, row_alt, fg) = (t.row_number(), t.null_fg(), t.row_alt(), t.fg());
         let cols2 = cols.clone();
@@ -13498,28 +15396,20 @@ let mut ask = div()
         // place value, which is most of what scanning a column of amounts is.
         let aligns: HashMap<usize, crate::workspace::Align> = cols
             .iter()
-            .map(|(ci, _)| {
-                let declared = tab
-                    .columns
-                    .get(*ci)
-                    .map(|c| c.type_name.as_str())
-                    .filter(|x| !x.trim().is_empty());
-                let sum = crate::workspace::column_summary(&tab.rows, *ci, declared);
-                (*ci, crate::workspace::cell_align(sum.kind))
-            })
+            .map(|(ci, _)| (*ci, crate::workspace::cell_align(sums[ci].kind)))
             .collect();
 
         let list = uniform_list(
             "rows",
-            rows.len(),
+            row_count,
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx2| {
                 // Read from the workspace rather than from a captured copy: a
                 // captured one is this frame's answer to last frame's question,
                 // and the editor has to appear in the frame the click lands in.
                 let tb = this.tabs.iter().find(|t| t.id == tab_id);
                 let editing_cell = tb.and_then(|t| t.editing);
-                let editable_here = tb.map_or(false, |t| {
-                    this.meta(&t.driver).map_or(false, |m| m.caps.edit) && t.object.is_some()
+                let editable_here = tb.is_some_and(|t| {
+                    this.meta(&t.driver).is_some_and(|m| m.caps.edit) && t.object.is_some()
                 });
                 let edit_input = this.inputs.get(&(tab_id, "edit".to_string())).cloned();
                 let hover_bg = this.t().hover_mark();
@@ -13533,6 +15423,7 @@ let mut ask = div()
                 // cursor competing with the first.
                 let here_col = tb.map(|t| t.cursor_col).unwrap_or(0);
                 let (sel_bg, accent) = (this.t().selected_mark(), this.t().accent());
+                let line_c = this.t().border_subtle();
                 let mut out = Vec::new();
                 for i in range {
                     let on = here == Some(i);
@@ -13545,12 +15436,12 @@ let mut ask = div()
                         // filled background AND an edge. The background alone
                         // is nearly invisible on several light palettes even
                         // after `selected_mark`; the edge is unmistakable.
-                        .when(on, |d| d.bg(sel_bg).border_l_2().border_color(accent))
+                        .when(on, |d| d.bg(sel_bg))
                         // The edge is reserved on EVERY row, in the row's own
                         // colour: without it the chosen row is two pixels wider
                         // than its neighbours and the whole grid shifts as the
                         // cursor moves.
-                        .when(!on, |d| d.border_l_2().border_color(gpui::transparent_black()))
+                        .map(|d| crate::widgets::edge_colour(d, if on { accent } else { gpui::transparent_black().into() }))
                         .on_click(cx2.listener(move |this, _, _, cx| {
                             this.select_row(tab_id, i, cx);
                         }))
@@ -13565,8 +15456,8 @@ let mut ask = div()
                                     .tabs
                                     .iter()
                                     .find(|t| t.id == tab_id)
-                                    .map_or(false, |t| {
-                                        this.meta(&t.driver).map_or(false, |m| m.caps.edit)
+                                    .is_some_and(|t| {
+                                        this.meta(&t.driver).is_some_and(|m| m.caps.edit)
                                             && t.object.is_some()
                                     });
                                 this.open_menu(
@@ -13588,6 +15479,11 @@ let mut ask = div()
                         // Alternating rows: the stripe is a surface from the
                         // theme, not a computed shade.
                         .when(i % 2 == 1, |d| d.bg(row_alt))
+                        // A HAIRLINE under every row, drawn as a child rather
+                        // than as a border: one border colour covers all four
+                        // sides, and the chosen row's left edge is the accent.
+                        .relative()
+                        .child(crate::widgets::rule_under(line_c))
                         .child(
                             div()
                                 .w(px(ms.num_w()))
@@ -13600,7 +15496,7 @@ let mut ask = div()
                         );
                     for (at, (ci, _)) in cols2.iter().enumerate() {
                         let on_cell = on && at == here_col;
-                        let cell = rows.get(i).and_then(|r| r.get(*ci));
+                        let cell = tb.and_then(|t| t.rows.get(i)).and_then(|r| r.get(*ci));
                         let (text, colour, is_null) = match cell.and_then(cell_text) {
                             None => ("NULL".to_string(), null_fg, true),
                             Some(s) => (s.replace('\n', "⏎"), fg, false),
@@ -13612,7 +15508,7 @@ let mut ask = div()
                         // the row rather than change it — and neither is a
                         // column the engine never mentioned.
                         let col_editable =
-                            tb.map_or(false, |t| crate::workspace::column_editable(t, *ci));
+                            tb.is_some_and(|t| crate::workspace::column_editable(t, *ci));
                         // The GRID had no way to edit at all. Editing existed in
                         // the detail panel only, which is not where somebody
                         // looks for it — "there is no editing in table" was
@@ -13629,7 +15525,7 @@ let mut ask = div()
                                             .text_size(ms.body())
                                             .child(input),
                                     )
-                                    .child(div().w(px(3.0)).flex_none());
+                                    .child(div().w(px(crate::widgets::GRIP_W)).flex_none());
                                 continue;
                             }
                         }
@@ -13691,7 +15587,7 @@ let mut ask = div()
                                         }
                                     })),
                             )
-                            .child(div().w(px(3.0)).flex_none());
+                            .child(div().w(px(crate::widgets::GRIP_W)).flex_none());
                     }
                     out.push(line);
                 }
@@ -13834,24 +15730,23 @@ let mut ask = div()
                     ),
             );
         }
-        // The move and the release are on the WHOLE result area, not on the bar:
+        // The move and the release are followed by the WINDOW, not by the bar:
         // a drag that stopped the moment the pointer left a twelve-pixel strip
-        // would be a drag nobody could finish.
-        let out = out
-            .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
+        // would be a drag nobody could finish, and one released outside the
+        // result area was one nobody could end. See `widgets::follow_pointer`.
+        let out = out.child(crate::widgets::follow_pointer(
+            cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
                 if this.hbar_drag.get() {
                     this.drag_hbar_to(f32::from(ev.position.x), total_w);
                     cx.notify();
                 }
-            }))
-            .on_mouse_up(
-                gpui::MouseButton::Left,
-                cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
-                    if this.hbar_drag.replace(false) {
-                        cx.notify();
-                    }
-                }),
-            );
+            }),
+            cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                if this.hbar_drag.replace(false) {
+                    cx.notify();
+                }
+            }),
+        ));
         out.into_any_element()
     }
 
@@ -13921,13 +15816,10 @@ let mut ask = div()
         // scroller is a row item whose height is its content — all hundred
         // rows of it — so it grows past the pane and scrolls nothing, which
         // is the same fault one axis over that this area has had twice.
-        let group = SharedString::from(format!("{id}-scroller"));
+        // BESIDE the content, not over it. Laid over the right edge it covered
+        // the last thing on every row — the delete button of every document —
+        // and a click there landed on the bar.
         let row = div()
-            .group(group.clone())
-            // What the bar is positioned against. It lies OVER the content,
-            // so a column of rows is not narrowed by three pixels of
-            // furniture that is only wanted while somebody is scrolling.
-            .relative()
             .flex()
             .size_full()
             .min_h_0()
@@ -13945,36 +15837,30 @@ let mut ask = div()
             return row.into_any_element();
         };
         let (frac, at) = (b.frac, b.at);
-        let dragging = self.vbar_drag.get();
-        // THIN AND SEE-THROUGH. A bar is furniture: it says where in the
-        // content this is, and the content is what somebody came to read. So
-        // it is the accent at a third of its weight, thickening under the
-        // pointer and again while it is being dragged — and there is no
-        // track behind it at all.
+        let dragging = self.vbar_drag.get() == Some(id);
+        // ALWAYS there when there is more: a bar that appeared only under the
+        // pointer said nothing to somebody reading, which is when "is there
+        // more below" is asked. A faint track says where it can go; the thumb
+        // is solid enough to find without looking for it.
         let thumb = Rgba {
-            a: if dragging { 0.85 } else { 0.35 },
+            a: if dragging { 0.9 } else { 0.6 },
             ..t.accent()
         };
-        let row = row.child(
+        row.child(
             div()
                 .id(SharedString::from(format!("{id}-vbar")))
-                .absolute()
-                .top_0()
-                .right_0()
+                .flex_none()
                 .h_full()
                 .w(px(ms.hbar_h()))
+                // OFF THE WINDOW'S EDGE. The result area runs to the right
+                // border of the window, and a compositor keeps the last few
+                // pixels there for its own resize grip: a bar laid on them
+                // showed the resize cursor and never got the press.
+                .mr(px(ms.edge_gap()))
                 .flex()
                 .flex_col()
                 .cursor_pointer()
-                // SHOWN WHILE THE POINTER IS HERE. A bar answers "where am I
-                // and is there more", which is a question people have while
-                // they are reading this box and not while they are reading
-                // another one. The bar is inside the group it reacts to, so
-                // moving onto it to drag it does not lose the hover — the
-                // mistake the tree's own links made.
-                .when(!dragging, |d| {
-                    d.invisible().group_hover(group.clone(), |d| d.visible())
-                })
+                .bg(t.border_subtle())
                 .child(div().h(gpui::relative(at)).w_full())
                 .child(div().h(gpui::relative(frac)).w_full().bg(thumb))
                 // Pressing anywhere on the track jumps there, which is what a
@@ -13984,33 +15870,35 @@ let mut ask = div()
                     cx.listener({
                         let h = handle.clone();
                         move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                            this.vbar_drag.set(true);
+                            this.vbar_drag.set(Some(id));
                             jump_y(&h, f32::from(ev.position.y), top, shown, total, max);
                             cx.notify();
                         }
                     }),
                 ),
-        );
-        // The move and the release are on the WHOLE view, not on the bar: a
-        // drag that stopped the moment the pointer left a six-pixel strip
-        // would be a drag nobody could finish.
-        row.on_mouse_move(cx.listener({
-            let h = handle.clone();
-            move |this, ev: &gpui::MouseMoveEvent, _, cx| {
-                if this.vbar_drag.get() {
-                    jump_y(&h, f32::from(ev.position.y), top, shown, total, max);
-                    cx.notify();
+        )
+        // The move and the release are followed by the WINDOW. On the view they
+        // were heard only while the view itself was hovered — and every row's
+        // buttons block the pointer, so a drag across them stopped dead, which
+        // is the bar that "cannot be dragged". Each bar acts only when it is the
+        // one being dragged (`vbar_drag` holds its id).
+        .child(crate::widgets::follow_pointer(
+            cx.listener({
+                let h = handle.clone();
+                move |this, ev: &gpui::MouseMoveEvent, _, cx| {
+                    if this.vbar_drag.get() == Some(id) {
+                        jump_y(&h, f32::from(ev.position.y), top, shown, total, max);
+                        cx.notify();
+                    }
                 }
-            }
-        }))
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
-                if this.vbar_drag.replace(false) {
+            }),
+            cx.listener(move |this, _: &gpui::MouseUpEvent, _, cx| {
+                if this.vbar_drag.get() == Some(id) {
+                    this.vbar_drag.set(None);
                     cx.notify();
                 }
             }),
-        )
+        ))
         .into_any_element()
     }
 
@@ -14054,7 +15942,7 @@ let mut ask = div()
         // ENGINE says whether this result can be written to, and a result
         // that is not a table of some object cannot be.
         let can_write =
-            self.meta(&tab.driver).map_or(false, |m| m.caps.edit) && tab.object.is_some();
+            self.meta(&tab.driver).is_some_and(|m| m.caps.edit) && tab.object.is_some();
         // IT SCROLLS. It was `overflow_hidden`, which CLIPS: every record
         // past the height of the pane was drawn and then thrown away, so a
         // result with twenty records showed the first few and nothing could
@@ -14074,8 +15962,10 @@ let mut ask = div()
         // Everything on screen, in one go — the answer to "I want this
         // somewhere else" when the something else is the whole result.
         if !tab.rows.is_empty() {
-            let docs: Vec<Value> = (0..tab.rows.len().min(200)).map(|i| tab.document(i)).collect();
-            let all = serde_json::to_string_pretty(&docs).unwrap_or_else(|_| "[]".into());
+            // The text is made WHEN THE BUTTON IS PRESSED. It was made on
+            // every frame — two hundred documents pretty-printed twenty-five
+            // times a second while a task ran — for a button pressed once.
+            let tab_id = tab.id;
             out = out.child(
                 div()
                     .flex()
@@ -14083,11 +15973,14 @@ let mut ask = div()
                     .gap_2()
                     .px_2()
                     .py_1()
-                    .child(self.small(format!("{} document(s)", tab.rows.len()), t.muted()))
+                    .child(self.small(self.lang.fill("tree.n_documents", &[("n", &tab.rows.len())]), t.muted()))
                     .child(
                         btn(t, ms, "tree-copy-all", self.tr("ui.copy_all"), Btn::Link)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(all.clone()));
+                                let Some(tb) = this.tabs.iter().find(|t| t.id == tab_id) else { return };
+                                let docs: Vec<Value> = (0..tb.rows.len().min(200)).map(|i| tb.document(i)).collect();
+                                let all = serde_json::to_string_pretty(&docs).unwrap_or_else(|_| "[]".into());
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(all));
                                 this.toast(this.tr("toast.copied").to_string(), false);
                                 cx.notify();
                             })),
@@ -14103,12 +15996,14 @@ let mut ask = div()
                     .id(SharedString::from(format!("doc-{tab_id}-{i}")))
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1()
                     .px_2()
-                    .py(px(2.0))
+                    .py(px(ms.row_pad()))
                     .cursor_pointer()
                     .hover(|d| d.bg(t.hover_mark()))
-                    .child(self.small(format!("{}", i + 1), t.row_number()))
+                    // The row's number IN THE RESULT, like the grid's: on page
+                    // three the first document is 401, not 1.
+                    .child(self.small(format!("{}", tab.from + i + 1), t.row_number()))
                     .child(self.small(if open { "\u{f0d7}" } else { "\u{f0da}" }, t.muted()))
                     // THE PREVIEW TAKES WHAT IS LEFT, and the links after it
                     // sit against the right edge.
@@ -14136,12 +16031,10 @@ let mut ask = div()
                             .truncate()
                             .text_size(ms.small())
                             .text_color(t.fg())
-                            .tooltip(crate::tip::Tip::build(
-                                crate::workspace::doc_preview(&doc, 400),
-                                None,
-                                self.theme.clone(),
-                                self.scale,
-                            ))
+                            // No tooltip: it repeated the line under the pointer
+                            // in a card that covered the next rows, on every row
+                            // the pointer crossed. The caret opens the whole
+                            // document, which is what the card was standing in for.
                             .child(SharedString::from(crate::workspace::doc_preview(&doc, 400))),
                     )
                     // THE WHOLE DOCUMENT, from the tree. A field in the tree
@@ -14169,14 +16062,14 @@ let mut ask = div()
                         "\u{f0c5}",
                         "ui.copy",
                         t.muted(),
-                        cx.listener({
-                            let text =
-                                serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".into());
-                            move |this, _, _, cx| {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
-                                this.toast(this.tr("toast.copied").to_string(), false);
-                                cx.notify();
-                            }
+                        // Made at the click, not at every frame: see the
+                        // "copy all" above.
+                        cx.listener(move |this, _, _, cx| {
+                            let Some(tb) = this.tabs.iter().find(|t| t.id == tab_id) else { return };
+                            let text = serde_json::to_string_pretty(&tb.document(i)).unwrap_or_else(|_| "{}".into());
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                            this.toast(this.tr("toast.copied").to_string(), false);
+                            cx.notify();
                         }),
                     ))
                     // REMOVING ONE, where the engine says a row can be
@@ -14205,7 +16098,7 @@ let mut ask = div()
                     })),
             );
             if open {
-                out = out.child(self.tree_level(self.value_el(&doc, tab, 1, Some(i), cx)));
+                out = out.child(self.tree_level(self.value_el(&doc, tab, 1, Some(i), &i.to_string(), cx)));
             }
         }
         self.scrolled_y(&self.tree_scroll.clone(), "tree", out.into_any_element(), cx)
@@ -14381,6 +16274,7 @@ let mut ask = div()
         let (t, ms) = (self.t(), self.scale);
         let tab_id = tab.id;
         let what = tab.object.as_ref().map(|(n, _)| n.clone()).unwrap_or_default();
+        let as_doc = self.insert_doc.as_ref().filter(|(id, _)| *id == tab_id).map(|(_, ed)| ed.clone());
         // EIGHT BOXES' WORTH, and the rest scrolls. A table of forty columns
         // would otherwise take the whole window and push the result it is
         // about off the bottom of it.
@@ -14455,9 +16349,24 @@ let mut ask = div()
                             t.title(),
                         ))
                         .child(div().flex_1())
-                        .child(self.small(self.tr("insert.blank_default"), t.muted())),
+                        .child(self.small(
+                            self.tr(if as_doc.is_some() { "insert.doc_hint" } else { "insert.blank_default" }),
+                            t.muted(),
+                        )),
                 )
-                .child(fields)
+                .child(match as_doc {
+                    // Twelve lines of document, the same height the document
+                    // editor takes: enough for a record, not the whole window.
+                    Some(ed) => div()
+                        .w_full()
+                        .h(px(f32::from(ms.line_h()) * 12.0))
+                        .flex_none()
+                        .border_1()
+                        .border_color(t.border_subtle())
+                        .child(ed)
+                        .into_any_element(),
+                    None => fields.into_any_element(),
+                })
                 .child(
                     div()
                         .flex()
@@ -14492,7 +16401,7 @@ let mut ask = div()
             .gap_2()
             .child(div().flex_1().child(self.field(ms.small(), input.clone())))
             .child(
-                btn(t, ms, "edit-ok", "\u{f00c}", Btn::Link)
+                self.btn_icon("edit-ok", "\u{f00c}", "", Btn::Link)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.commit_edit(tab_id, cx);
                         cx.notify();
@@ -14540,7 +16449,7 @@ let mut ask = div()
             .ml(px((step - gap).max(0.0)))
             .pl(px(gap))
             .border_l_1()
-            .border_color(t.divider())
+            .border_color(t.border_subtle())
             .child(child)
     }
 
@@ -14553,37 +16462,89 @@ let mut ask = div()
         // Which result ROW this document is, when it is one. Without it a field
         // cannot be addressed and so cannot be written.
         row: Option<usize>,
+        // Where this value sits in its document — `3.address.city` — which is
+        // what makes the ids below unique. They were keyed by the field name
+        // and the row, and a nested field has no row: every `name` at every
+        // depth of every document was one element to gpui, and hovering one
+        // showed the copy link on all of them.
+        path: &str,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let t = self.t();
         let ms = self.scale;
         let mut out = div().flex().flex_col();
         let tab_id_for_edit = tab.id;
-        match v {
-            Value::Object(m) => {
-                for (k, val) in m {
-                    let declared = tab
-                        .columns
-                        .iter()
-                        .find(|c| &c.name == k)
-                        .map(|c| c.type_name.as_str());
+        // An ARRAY's items are rows too, named by their place in it: they were
+        // a `[3]` that could not be opened, in the one view that is a tree.
+        let entries: Option<Vec<(String, &Value)>> = match v {
+            Value::Object(m) => Some(m.iter().map(|(k, x)| (k.clone(), x)).collect()),
+            Value::Array(a) => Some(a.iter().enumerate().map(|(i, x)| (i.to_string(), x)).collect()),
+            _ => None,
+        };
+        match entries {
+            Some(entries) => {
+                for (k, val) in entries {
+                    let k = &k;
+                    // The schema names the TOP level's fields only.
+                    let declared = if depth == 1 {
+                        tab.columns.iter().find(|c| &c.name == k).map(|c| c.type_name.as_str())
+                    } else {
+                        None
+                    };
                     let badge = type_badge(val, declared);
-                    let fgroup = SharedString::from(format!("tf-{}-{k}", tab.id));
+                    let here = format!("{path}.{k}");
+                    let fgroup = SharedString::from(format!("tf-{}-{here}", tab.id));
+                    // WHAT FOLDS: an object or an array with something in it.
+                    // An ObjectId or a date arrives as an object too, and
+                    // opening one showed `$oid str …` under the very value it
+                    // had just said.
+                    let fold_key = format!("{}/{here}", tab.id);
+                    let folds = matches!(badge, "object" | "array")
+                        && match val {
+                            Value::Object(m) => !m.is_empty(),
+                            Value::Array(a) => !a.is_empty(),
+                            _ => false,
+                        };
+                    let open = folds && self.doc_open.contains(&fold_key);
+                    let caret = if folds {
+                        let key = fold_key.clone();
+                        div()
+                            .id(SharedString::from(format!("tfold-{here}-{}", tab.id)))
+                            .flex_none()
+                            .cursor_pointer()
+                            .child(self.fold_box(Some(open)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_doc_fold(key.clone());
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    } else {
+                        self.fold_box(None).into_any_element()
+                    };
                     out = out.child(
                         div()
                             .group(fgroup.clone())
                             .flex()
                             .items_center()
                             .gap_2()
+                            // WHICH ROW THE POINTER IS ON. Forty fields of
+                            // name-type-value read as a page of text, and the
+                            // eye lost its line between the name and the value.
+                            .hover(|d| d.bg(t.hover_mark()))
                             // The LEVEL carries the indent now, not the row:
                             // see `tree_level`.
-                            .pl(px(ms.marker_w()))
-                            .py(px(1.0))
+                            .py(px(ms.row_pad()))
+                            .child(caret)
                             .child(
                                 div()
                                     .flex_none()
                                     .text_size(ms.small())
-                                    .text_color(t.muted())
+                                    // The NAME in the key colour the JSON view
+                                    // uses, so the two views say "field" the
+                                    // same way. Muted, it was the same grey as
+                                    // the values and the eye could not find
+                                    // where one field ended and its value began.
+                                    .text_color(t.field_name())
                                     .child(SharedString::from(k.clone())),
                             )
                             // BEFORE the value, not after it. On the right it
@@ -14617,7 +16578,8 @@ let mut ask = div()
                                     // that turned into a box would hide the
                                     // very thing being changed.
                                     (Some(r), Some(ci)) if tab.editing == Some((r, ci)) => div()
-                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
                                         .px_1()
                                         .bg(t.selected_mark())
                                         .border_1()
@@ -14628,7 +16590,8 @@ let mut ask = div()
                                         .into_any_element(),
                                     (Some(r), Some(ci)) => div()
                                         .id(SharedString::from(format!("tv-{}-{r}-{ci}", tab.id)))
-                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
                                         .cursor_pointer()
                                         .hover(|d| d.bg(t.hover_mark()))
                                         .text_size(ms.small())
@@ -14647,7 +16610,8 @@ let mut ask = div()
                                         }))
                                         .into_any_element(),
                                     _ => div()
-                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(ms.small())
                                         .text_color(t.fg())
                                         .child(SharedString::from(preview(val)))
@@ -14660,30 +16624,31 @@ let mut ask = div()
                             // had forty "copy" links down its right-hand side,
                             // and the column of them was read before the data.
                             .child({
-                                let raw = match val {
-                                    Value::String(s) => s.clone(),
-                                    other => serde_json::to_string_pretty(other)
-                                        .unwrap_or_else(|_| other.to_string()),
-                                };
+                                // The VALUE is kept and printed at the click;
+                                // printing it was a cost of every frame for
+                                // every field on screen.
+                                let raw = val.clone();
                                 div()
-                                    .id(SharedString::from(format!(
-                                        "fcopy-{}-{}-{k}",
-                                        tab_id_for_edit,
-                                        row.unwrap_or(0)
-                                    )))
+                                    .id(SharedString::from(format!("fcopy-{tab_id_for_edit}-{here}")))
                                     .flex_none()
                                     .px_1()
                                     .invisible()
                                     .group_hover(fgroup.clone(), |d| d.visible())
                                     .cursor_pointer()
-                                    .hover(|d| d.bg(t.hover_mark()))
+                                    // Visible under the pointer itself as well,
+                                    // whatever the group's hover says (the tab
+                                    // cross vanished from under the pointer that way).
+                                    .hover(|d| d.visible().bg(t.hover_mark()))
                                     .text_size(ms.tiny())
                                     .text_color(t.muted())
                                     .child(self.tr("ui.copy"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            raw.clone(),
-                                        ));
+                                        let text = match &raw {
+                                            Value::String(s) => s.clone(),
+                                            other => serde_json::to_string_pretty(other)
+                                                .unwrap_or_else(|_| other.to_string()),
+                                        };
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                                         this.toast(this.tr("toast.copied").to_string(), false);
                                         cx.notify();
                                     }))
@@ -14694,24 +16659,24 @@ let mut ask = div()
                     // smear of text.
                     let editing_this = row
                         .zip(tab.columns.iter().position(|c| &c.name == k))
-                        .map_or(false, |(r, ci)| tab.editing == Some((r, ci)));
-                    if matches!(val, Value::Object(_)) && depth < 4 && !editing_this {
+                        .is_some_and(|(r, ci)| tab.editing == Some((r, ci)));
+                    if open && depth < 32 && !editing_this {
                         // A nested object's fields are NOT offered for editing:
                         // `row.write` sets a top-level field, and pretending to
                         // write `a.b.c` by sending `c` would write the wrong
                         // thing. Shown, not editable, is the honest pairing.
                         out = out
-                            .child(self.tree_level(self.value_el(val, tab, depth + 1, None, cx)));
+                            .child(self.tree_level(self.value_el(val, tab, depth + 1, None, &here, cx)));
                     }
                 }
             }
-            other => {
+            None => {
                 out = out.child(
                     div()
                         .pl(px(ms.marker_w()))
                         .text_size(ms.small())
                         .text_color(t.fg())
-                        .child(SharedString::from(preview(other))),
+                        .child(SharedString::from(preview(v))),
                 );
             }
         }
@@ -14750,23 +16715,21 @@ let mut ask = div()
         gpui::StyledText::new(SharedString::from(text.to_string())).with_runs(runs)
     }
 
+    /// Open or shut one object or array inside a document — see `doc_open`.
+    fn toggle_doc_fold(&mut self, key: String) {
+        if !self.doc_open.remove(&key) {
+            self.doc_open.insert(key);
+        }
+    }
+
     fn json_el(&self, tab: &Tab, cx: &mut Context<Self>) -> gpui::AnyElement {
         let (t, ms) = (self.t(), self.scale);
         let tab_id = tab.id;
-        let can_edit = self.meta(&tab.driver).map_or(false, |m| m.caps.edit)
+        let can_edit = self.meta(&tab.driver).is_some_and(|m| m.caps.edit)
             && tab.object.is_some();
         // `to_string_pretty` is fixed at two spaces, so the indent is chosen by
         // handing the formatter the exact run of spaces to use.
         let pad = " ".repeat(self.json_indent as usize);
-        let render = |v: &Value| -> String {
-            let mut buf = Vec::new();
-            let fmt = serde_json::ser::PrettyFormatter::with_indent(pad.as_bytes());
-            let mut ser = serde_json::Serializer::with_formatter(&mut buf, fmt);
-            match serde::Serialize::serialize(v, &mut ser) {
-                Ok(()) => String::from_utf8(buf).unwrap_or_else(|_| "{}".into()),
-                Err(_) => "{}".into(),
-            }
-        };
 
         let mut out = div()
             .id("json-view")
@@ -14788,8 +16751,7 @@ let mut ask = div()
                 .w_full()
                 .py_1()
                 .border_b_1()
-                .border_color(t.border());
-            let text = render(&doc);
+                .border_color(t.border_subtle());
             // The number stays; "copy" and "edit" come out UNDER THE POINTER.
             // Two hundred documents each carrying two controls is four hundred
             // links down the view, and the eye reads the column of them before
@@ -14817,9 +16779,11 @@ let mut ask = div()
                 "ui.copy",
                 t.muted(),
                 cx.listener({
-                    let text = text.clone();
+                    let pad = pad.clone();
                     move |this, _, _, cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                        let Some(tb) = this.tabs.iter().find(|t| t.id == tab_id) else { return };
+                        let text = pretty_with(&tb.document(i), &pad);
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                         this.toast(this.tr("toast.copied").to_string(), false);
                         cx.notify();
                     }
@@ -14875,7 +16839,7 @@ let mut ask = div()
                 .gap_2()
                 .cursor_pointer()
                 .hover(|d| d.bg(t.hover_mark()))
-                .child(self.small(format!("{}", i + 1), t.row_number()))
+                .child(self.small(format!("{}", tab.from + i + 1), t.row_number()))
                 .child(self.small(if open { "\u{f0d7}" } else { "\u{f0da}" }, t.muted()))
                 // WHAT IS IN IT, while it is shut. `{6}` on fifty lines is a
                 // list of things that cannot be told apart.
@@ -14925,13 +16889,13 @@ let mut ask = div()
                             .rows
                             .get(i)
                             .and_then(|r| r.get(ci))
-                            .map(|v| preview(v))
+                            .map(preview)
                             .unwrap_or_default();
                         block = block.child(
                             div()
                                 .flex()
                                 .gap_2()
-                                .py(px(1.0))
+                                .py(px(ms.row_pad()))
                                 .child(div().w(px(ms.base() * 9.0)).flex_none().child(
                                     self.small(col.name.clone(), t.muted()),
                                 ))
@@ -14952,7 +16916,7 @@ let mut ask = div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .py(px(1.0))
+                            .py(px(ms.row_pad()))
                             .child(
                                 div()
                                     .w(px(ms.base() * 9.0))
@@ -14995,20 +16959,47 @@ let mut ask = div()
                         ),
                 );
             } else {
+                // LINE BY LINE, so every object and array inside the document
+                // folds where it opens, as the document itself does.
+                //
                 // A long line is scrolled to, not wrapped: a JSON document
                 // rewrapped at the window's edge stops lining up, and lining up
                 // is what reading it as a tree depends on.
+                let shut = |p: &str| !p.is_empty() && !self.doc_open.contains(&format!("{tab_id}/{i}{p}"));
+                let step = ms.indent_by(self.json_indent);
+                let mut lines = div().flex().flex_col().min_w_full();
+                for (n, line) in crate::workspace::json_lines(&doc, &shut).into_iter().enumerate() {
+                    let mut row = div()
+                        .flex()
+                        .items_center()
+                        .whitespace_nowrap()
+                        .text_size(ms.small())
+                        .hover(|d| d.bg(t.hover_mark()))
+                        .child(div().flex_none().w(px(step * line.depth as f32)));
+                    row = match line.fold {
+                        // The document's own line folds the whole of it, as
+                        // its head does.
+                        Some(path) if !path.is_empty() => row.child(
+                            div()
+                                .id(SharedString::from(format!("jfold-{tab_id}-{i}-{n}")))
+                                .flex_none()
+                                .cursor_pointer()
+                                .child(self.fold_box(Some(line.open)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_doc_fold(format!("{tab_id}/{i}{path}"));
+                                    cx.notify();
+                                })),
+                        ),
+                        _ => row.child(self.fold_box(None)),
+                    };
+                    lines = lines.child(row.child(self.json_text(&line.text)));
+                }
                 block = block.child(
                     div()
                         .id(SharedString::from(format!("jdoc-{tab_id}-{i}")))
                         .w_full()
                         .overflow_x_scroll()
-                        .child(
-                            div()
-                                .whitespace_nowrap()
-                                .text_size(ms.small())
-                                .child(self.json_text(&text)),
-                        ),
+                        .child(lines),
                 );
             }
             out = out.child(block);
@@ -15043,7 +17034,7 @@ let mut ask = div()
             .flex_none()
             .bg(t.panel())
             .border_t_1()
-            .border_color(t.border());
+            .border_color(t.border_subtle());
         for page in [Drawer::Tasks, Drawer::Log, Drawer::Command] {
             tabs = tabs.child(
                 chip(t, ms, format!("drawer-{}", page.id()), self.tr(page.key()), page == which)
@@ -15057,7 +17048,7 @@ let mut ask = div()
             );
         }
         tabs = tabs.child(div().flex_1()).child(
-            btn(t, ms, "drawer-close", "\u{f00d}", Btn::Quiet).on_click(cx.listener(
+            self.btn_icon("drawer-close", "\u{f00d}", "", Btn::Quiet).on_click(cx.listener(
                 |this, _, _, cx| {
                     this.drawer = None;
                     cx.notify();
@@ -15109,15 +17100,19 @@ let mut ask = div()
                         .child(self.small(fmt_duration(task.duration()), t.muted()));
                     // Stoppable from here too: this is where somebody looks
                     // when something is taking too long.
-                    if let (true, Some(call_id)) = (running, call) {
+                    let is_export = self.exporting.as_ref().map(|e| e.task) == Some(id);
+                    if running && (call.is_some() || is_export) {
                         row = row.child(
-                            btn(t, ms, format!("drawer-stop-{id}"), "\u{f00d}", Btn::Quiet)
+                            self.btn_icon(format!("drawer-stop-{id}"), "\u{f00d}", "", Btn::Quiet)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.ask(
-                                        Pending::Ignore("cancel"),
-                                        "query.cancel",
-                                        json!({ "call_id": call_id }),
-                                    );
+                                    match call {
+                                        Some(call_id) if !is_export => this.ask(
+                                            Pending::Ignore("cancel"),
+                                            "query.cancel",
+                                            json!({ "call_id": call_id }),
+                                        ),
+                                        _ => this.stop_export(),
+                                    }
                                     cx.notify();
                                 })),
                         );
@@ -15164,7 +17159,7 @@ let mut ask = div()
             Drawer::Command => {
                 // The same answer the line will be sent to, so the prompt
                 // cannot name one database while the statement goes to another.
-                let target = self.target_conn().unwrap_or_else(|| "nothing connected".into());
+                let target = self.target_conn().unwrap_or_else(|| self.tr("toast.nothing_connected").to_string());
                 body = body.child(
                     div()
                         // Its OWN key context, so `up` here walks the history
@@ -15186,7 +17181,7 @@ let mut ask = div()
                         .child(div().flex_1().child(self.field(ms.small(), self.console.clone()))),
                 );
                 body = body.child(self.small(
-                    format!("{}", self.lang.tr("console.hint")),
+                    self.lang.tr("console.hint").to_string(),
                     t.muted(),
                 ));
                 // The confirmation. The REASON is the sentence, not a title bar.
@@ -15211,8 +17206,14 @@ let mut ask = div()
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if let Some((conn, stmt, _)) = this.confirm.take() {
                                                     this.run_statement_approved(&conn, &stmt, cx);
-                                                    this.console
-                                                        .update(cx, |i, cx| i.set_text("", cx));
+                                                    // The box is cleared only if it still
+                                                    // holds THE statement: what was typed
+                                                    // while the card was up is the next
+                                                    // one, and it was wiped with this one.
+                                                    let same = this.console.read(cx).text().trim() == stmt.trim();
+                                                    if same {
+                                                        this.console.update(cx, |i, cx| i.set_text("", cx));
+                                                    }
                                                 }
                                                 cx.notify();
                                             })),
@@ -15252,7 +17253,7 @@ let mut ask = div()
             .px_3()
             .bg(t.status())
             .border_t_1()
-            .border_color(t.border())
+            .border_color(t.border_subtle())
             .child(
                 div()
                     .flex()
@@ -15266,7 +17267,7 @@ let mut ask = div()
                     .items_center()
                     .gap_3()
                     .child(self.small(
-                        if self.store_ok { "store ok" } else { "no store" },
+                        if self.store_ok { self.tr("status.store_ok") } else { self.tr("status.no_store") },
                         if self.store_ok { t.muted() } else { t.warning() },
                     ))
                     // The three counters, and each one OPENS the page that
@@ -15354,7 +17355,7 @@ fn input_colors(t: &Theme) -> InputColors {
         cursor: t.accent(),
         selection: t.selection_bg(),
         background: t.base(),
-        border: t.border(),
+        border: t.border_subtle(),
     }
 }
 
@@ -15412,8 +17413,7 @@ impl Workspace {
                     } else {
                         t.panel()
                     })
-                    .border_l_2()
-                    .border_color(if x.bad { t.error() } else { t.accent() })
+                    .map(|d| crate::widgets::edge_colour(d, if x.bad { t.error() } else { t.accent() }))
                     .text_size(ms.body())
                     .text_color(if x.bad { t.error() } else { t.fg() })
                     .child(SharedString::from(x.text.clone()))
@@ -15513,9 +17513,11 @@ impl Workspace {
                 // so a dialect whose column declaration grows a field gets
                 // it drawn here without this knowing what it is.
                 lode_proto::AskKind::Rows { row: shape } => {
-                    let count = form.rows.get(&i).map(|r| r.len()).unwrap_or(0);
+                    let ids: Vec<u64> =
+                        form.rows.get(&i).map(|rs| rs.iter().map(|x| x.0).collect()).unwrap_or_default();
+                    let count = ids.len();
                     let mut group = div().flex().flex_col().flex_1().min_w_0().gap_1();
-                    for r in 0..count {
+                    for (at, r) in ids.iter().copied().enumerate() {
                         let mut line = div().flex().items_center().gap_1();
                         for (fi, f) in shape.asks.iter().enumerate() {
                             line = match &f.kind {
@@ -15523,8 +17525,8 @@ impl Workspace {
                                     let on = form
                                         .rows
                                         .get(&i)
-                                        .and_then(|rs| rs.get(r))
-                                        .and_then(|fs| fs.get(fi))
+                                        .and_then(|rs| rs.get(at))
+                                        .and_then(|fs| fs.1.get(fi))
                                         .copied()
                                         .unwrap_or(false);
                                     line.child(
@@ -15541,8 +17543,8 @@ impl Workspace {
                                                         .ddl
                                                         .as_mut()
                                                         .and_then(|f| f.rows.get_mut(&i))
-                                                        .and_then(|rs| rs.get_mut(r))
-                                                        .and_then(|fs| fs.get_mut(fi))
+                                                        .and_then(|rs| rs.iter_mut().find(|x| x.0 == r))
+                                                        .and_then(|fs| fs.1.get_mut(fi))
                                                     {
                                                         *v = !*v;
                                                     }
@@ -15573,9 +17575,12 @@ impl Workspace {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(rs) = this.ddl.as_mut().and_then(|f| f.rows.get_mut(&i)) {
                                             if rs.len() > 1 {
-                                                rs.remove(r);
+                                                rs.retain(|x| x.0 != r);
                                             }
                                         }
+                                        this.inputs.retain(|k, _| {
+                                            k.0 != 0 || !k.1.starts_with(&format!("ddl-{i}-{r}-"))
+                                        });
                                         cx.notify();
                                     })),
                             );
@@ -15586,16 +17591,11 @@ impl Workspace {
                     group = group.child(
                         btn(t, ms, format!("ddl-row-add-{i}"), self.tr("ddl.add_row"), Btn::Link).on_click(
                             cx.listener(move |this, _, _, cx| {
-                                let next = this
-                                    .ddl
-                                    .as_ref()
-                                    .and_then(|f| f.rows.get(&i))
-                                    .map(|r| r.len())
-                                    .unwrap_or(0);
+                                let Some(form) = this.ddl.as_mut() else { return };
+                                form.next_row += 1;
+                                let next = form.next_row;
+                                form.rows.entry(i).or_default().push((next, vec![false; shape.asks.len()]));
                                 this.ddl_row_inputs(i, next, &shape, cx);
-                                if let Some(rs) = this.ddl.as_mut().and_then(|f| f.rows.get_mut(&i)) {
-                                    rs.push(vec![false; shape.asks.len()]);
-                                }
                                 cx.notify();
                             }),
                         ),
@@ -15603,10 +17603,15 @@ impl Workspace {
                     row.items_start().child(group)
                 }
                 _ => {
-                    let Some(input) = self.inputs.get(&(0, format!("ddl-{i}"))) else {
-                        return None;
-                    };
-                    row.child(div().flex_1().child(self.field(ms.small(), input.clone())))
+                    // A box that is not there is ONE row missing, not the whole
+                    // card: `return None` here hid the card while `self.ddl`
+                    // stayed set, and Escape — which closes the DDL card before
+                    // anything under it — then closed something nobody could
+                    // see.
+                    match self.inputs.get(&(0, format!("ddl-{i}"))) {
+                        Some(input) => row.child(div().flex_1().child(self.field(ms.small(), input.clone()))),
+                        None => row,
+                    }
                 }
             };
             card = card.child(row);
@@ -15636,7 +17641,7 @@ impl Workspace {
                             div()
                                 .id(SharedString::from(format!("ddl-pick-{i}-{p}")))
                                 .px_2()
-                                .py(px(1.0))
+                                .py(px(ms.row_pad()))
                                 .cursor_pointer()
                                 .text_size(ms.small())
                                 .text_color(t.fg())
@@ -15713,20 +17718,37 @@ impl Workspace {
     fn table_columns(&self, conn: &str, table: &str, schema: Option<&str>) -> Vec<String> {
         // The same key the tree files its columns under — see where
         // `Pending::NodeColumns` is asked for.
-        let _ = schema;
-        let key = format!("{conn}/table/{table}");
+        let key = crate::workspace::node_key(conn, "table", table, schema);
         self.node_fields
             .get(&key)
             .map(|f| f.iter().map(|c| c.name.clone()).collect())
             .unwrap_or_default()
     }
 
+    /// The connections the busy card is about: the one it names, or — with
+    /// no name, when the window is closing — every one with a statement
+    /// running.
+    fn busy_targets(&self, name: &str) -> Vec<String> {
+        if !name.is_empty() {
+            return vec![name.to_string()];
+        }
+        let mut out: Vec<String> = Vec::new();
+        for t in self.tabs.iter().filter(|t| t.state == RunState::Running) {
+            if !out.contains(&t.conn_name) {
+                out.push(t.conn_name.clone());
+            }
+        }
+        out
+    }
+
     fn busy_el(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let (name, busy) = self.confirm_disconnect.clone()?;
         let (t, ms) = (self.t(), self.scale);
+        // An empty name is the WINDOW closing: every connection with
+        // something running, in one question. See `may_close`.
         let title = self
             .lang
-            .tr("busy.title")
+            .tr(if name.is_empty() { "busy.title_all" } else { "busy.title" })
             .replace("{name}", &name)
             .replace("{n}", &busy.len().to_string());
         let (a, b) = (name.clone(), name);
@@ -15772,8 +17794,10 @@ impl Workspace {
                                 .child(
                                     btn(t, ms, "busy-cancel", self.tr("busy.cancel"), Btn::Primary)
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.cancel_running_on(&a);
-                                            this.disconnect_now(&a);
+                                            for c in this.busy_targets(&a) {
+                                                this.cancel_running_on(&c);
+                                                this.disconnect_now(&c);
+                                            }
                                             this.confirm_disconnect = None;
                                             cx.notify();
                                         })),
@@ -15781,7 +17805,9 @@ impl Workspace {
                                 .child(
                                     btn(t, ms, "busy-anyway", self.tr("busy.anyway"), Btn::Danger)
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.disconnect_now(&b);
+                                            for c in this.busy_targets(&b) {
+                                                this.disconnect_now(&c);
+                                            }
                                             this.confirm_disconnect = None;
                                             cx.notify();
                                         })),
@@ -15801,14 +17827,17 @@ impl Workspace {
         let open = self.menu.as_ref()?;
         let (t, ms) = (self.t(), self.scale);
         let items = open.items();
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .w(px(ms.base() * 18.0))
-            .bg(t.raised())
-            .border_1()
-            .border_color(t.divider())
-            .py(px(2.0));
+        // A LONG menu — a table's columns — scrolls rather than running off
+        // the bottom of the window.
+        let mut list = crate::widgets::scroll("menu-list").outer(|d| {
+            d.flex_none()
+                .max_h(px(ms.palette_h()))
+                .w(px(ms.base() * 18.0))
+                .bg(t.raised())
+                .border_1()
+                .border_color(t.border_strong())
+                .py_1()
+        });
         for (n, item) in items.iter().enumerate() {
             let on = n == open.sel;
             let act = item.act.clone();
@@ -15831,12 +17860,8 @@ impl Workspace {
                     } else {
                         t.muted()
                     })
-                    .when(on && enabled, |d| {
-                        d.bg(t.selected_mark()).border_l_2().border_color(t.accent())
-                    })
-                    .when(!(on && enabled), |d| {
-                        d.border_l_2().border_color(gpui::transparent_black())
-                    })
+                    .when(on && enabled, |d| d.bg(t.selected_mark()))
+                    .map(|d| crate::widgets::edge(d, t, on && enabled))
                     .when(enabled, |d| d.cursor_pointer().hover(|h| h.bg(t.hover_mark())))
                     // The catalogue's words, or the ENGINE's where the item
                     // carries its own — a driver's label for a schema change
@@ -15860,6 +17885,15 @@ impl Workspace {
                 .left(px(open.at.0))
                 .top(px(open.at.1))
                 .occlude()
+                // A click ANYWHERE ELSE closes the menu. On the menu, as a
+                // press OUTSIDE it, rather than on the root as a press: the
+                // root does not hear a press on a control that blocks the
+                // pointer (`widgets::action`), so a click on a row's ✎ left the
+                // menu open over the window it then opened.
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.menu = None;
+                    cx.notify();
+                }))
                 .child(list)
                 .into_any_element(),
         )
@@ -15931,7 +17965,7 @@ impl Workspace {
                 self.open_object(&conn, &name, schema.as_deref(), &kind, cx)
             }
             Act::InsideNode { conn, name, schema, kind } => {
-                let key = format!("{conn}/{kind}/{name}");
+                let key = crate::workspace::node_key(&conn, &kind, &name, schema.as_deref());
                 self.toggle_inside(&key, &conn, &name, schema.as_deref(), &kind);
                 cx.notify();
             }
@@ -15951,7 +17985,7 @@ impl Workspace {
                         json!({ "conn_id": conn_id, "object": objref }),
                     );
                 } else {
-                    self.toast(format!("{conn} is not connected"), true);
+                    self.toast(self.lang.fill("toast.not_connected", &[("name", &conn)]), true);
                 }
             }
             Act::InsertIntoEditor(name) => self.insert_into_editor(&name, cx),
@@ -16005,6 +18039,12 @@ impl Workspace {
                 cx.notify();
             }
             Act::DuplicateTab(id) => self.run_in_new_tab(id, cx),
+            Act::PickCondColumn { tab, cond, column } => {
+                if let Some(c) = self.tabs.iter_mut().find(|t| t.id == tab).and_then(|t| t.builder.cond_mut(cond)) {
+                    c.col = column;
+                }
+                self.sync_builder(tab, cx);
+            }
             Act::OpenSaved { conn, name, kind } => match kind {
                 SavedKind::Query => {
                     let sql = self
@@ -16039,8 +18079,22 @@ impl Workspace {
                         ("store.dashboards.remove", Pending::Dashboards { conn: conn.clone() })
                     }
                 };
-                self.ask(pend, method, json!({ "conn": conn, "name": name }));
-                self.toast(format!("removed: {name}"), false);
+                // ASKED FIRST. One click took a saved query away for good,
+                // from a menu where the item next to it is "open"; the first
+                // click now says what the second will do.
+                let armed = (conn.clone(), name.clone(), kind);
+                if self.remove_armed.as_ref() != Some(&armed) {
+                    self.toast(self.tr("toast.remove_again").replace("{name}", &name), true);
+                    self.remove_armed = Some(armed);
+                    cx.notify();
+                    return;
+                }
+                self.remove_armed = None;
+                self.ask(
+                    Pending::SavedRemoved { name: name.clone(), then: Box::new(pend) },
+                    method,
+                    json!({ "conn": conn, "name": name }),
+                );
             }
         }
         cx.notify();
@@ -16080,10 +18134,10 @@ impl Workspace {
                     .items_center()
                     .justify_between()
                     .px_3()
-                    .py(px(3.0))
+                    .py(px(ms.row_pad()))
                     .cursor_pointer()
-                    .when(on, |d| d.bg(t.selected_mark()).border_l_2().border_color(t.accent()))
-                    .when(!on, |d| d.border_l_2().border_color(t.panel()))
+                    .when(on, |d| d.bg(t.selected_mark()))
+                    .map(|d| crate::widgets::edge(d, t, on))
                     .hover(|d| d.bg(t.hover_mark()))
                     .child(
                         // Both sides CUT at a real width. A long label pushed
@@ -16131,18 +18185,14 @@ impl Workspace {
                         .flex()
                         .flex_col()
                         .child(div().px_2().py_1().child(self.field(ms.body(), self.palette_input.clone())))
-                        .child(div().h(px(1.0)).w_full().bg(t.border()))
+                        .child(div().h(px(1.0)).w_full().bg(t.border_subtle()))
                         .child(list)
                         .child(
-                            div().px_3().py(px(2.0)).child(self.small(
-                                format!(
-                                    "{} of {} \u{2014} ctrl-n / ctrl-k move, ctrl-y takes, esc leaves",
-                                    // WHICH of them, not how many are drawn: "14
-                                    // of 60" said the same thing at the top of
-                                    // the list and at the bottom.
-                                    sel + 1,
-                                    matches.len()
-                                ),
+                            div().px_3().py(px(ms.row_pad())).child(self.small(
+                                // WHICH of them, not how many are drawn: "14
+                                // of 60" said the same thing at the top of the
+                                // list and at the bottom.
+                                self.lang.fill("palette.footer", &[("at", &(sel + 1)), ("n", &matches.len())]),
                                 t.muted(),
                             )),
                         ),
@@ -16161,6 +18211,7 @@ impl Render for Workspace {
         // so the two cannot disagree about anything but a resize in flight.
         // rail + panel + the canvas's own padding.
         self.canvas_w = (f32::from(window.viewport_size().width) - self.grid_left() - 8.0).max(120.0);
+        self.view_h = f32::from(window.viewport_size().height);
 
         // The cell card, if one has just opened, gets the keyboard — so the
         // typing that follows a double click goes into the box rather than
@@ -16261,51 +18312,13 @@ impl Render for Workspace {
                     this.move_row(-1, cx)
                 }
             }))
-            .on_action(cx.listener(|this, _: &Escape, window, cx| {
-                // Escape leaves whatever is in front, innermost first.
-                if this.menu.is_some() {
-                    this.menu = None;
-                } else if this.confirm_disconnect.is_some() {
-                    // Escape on a question means the answer that CHANGES
-                    // NOTHING, which here is to keep waiting.
-                    this.confirm_disconnect = None;
-                } else if this.ddl.is_some() {
-                    this.ddl = None;
-                } else if this.doc_editor.is_some() && this.doc_whole {
-                    let active = this.tabs.get(this.active).map(|t| t.id);
-                    if let Some(id) = active {
-                        this.leave_doc_edit(id, cx);
-                    }
-                } else if this.cell_editor.is_some() {
-                    // The CELL CARD, from anywhere. Its editor already leaves
-                    // on escape, but only while it has the keyboard — and
-                    // somebody who has clicked away and wants the card gone
-                    // presses escape without thinking about where the focus
-                    // is. A card that can only be dismissed from inside
-                    // itself is a card that traps the one person who looked
-                    // away from it.
-                    let active = this.tabs.get(this.active).map(|t| t.id);
-                    if let Some(tb) = this.tabs.iter_mut().find(|t| Some(t.id) == active) {
-                        tb.editing = None;
-                    }
-                    this.cell_editor = None;
-                } else if this.palette_open {
-                    this.palette_open = false;
-                } else if this.export_open {
-                    this.export_open = false;
-                } else if this.tabs.get(this.active).map_or(false, |x| x.detail.is_some()) {
-                    if let Some(tab) = this.tabs.get_mut(this.active) {
-                        tab.detail = None;
-                    }
-                } else {
-                    // Nothing in front: take focus back from the text field, so
-                    // the keys work again.
-                    window.focus(&this.focus);
-                }
-                cx.notify();
-            }))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
             .on_action(cx.listener(|this, _: &PaletteDown, _, cx| {
-                this.palette_sel = this.palette_sel.saturating_add(1);
+                // Not past the last line. The highlight was drawn clamped and
+                // the index was not, so Down at the end moved nothing on the
+                // screen and Enter then picked nothing at all.
+                let n = this.palette_matches(cx).len();
+                this.palette_sel = (this.palette_sel + 1).min(n.saturating_sub(1));
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &PaletteUp, _, cx| {
@@ -16380,15 +18393,20 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &GoTab8, _, cx| this.go_tab_at(7, cx)))
             .on_action(cx.listener(|this, _: &GoTab9, _, cx| this.go_tab_at(8, cx)))
             .on_action(cx.listener(|this, _: &PaletteAccept, _, cx| {
-                let pick = this.palette_matches(cx).into_iter().nth(this.palette_sel);
+                let matches = this.palette_matches(cx);
+                let at = this.palette_sel.min(matches.len().saturating_sub(1));
+                let pick = matches.into_iter().nth(at);
                 if let Some((_, it)) = pick {
                     this.palette_run(it.act, cx);
                 }
                 cx.notify();
             }))
             // A column being dragged is tracked at the root, because the mouse
-            // leaves the narrow handle long before the drag is over.
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            // leaves the narrow handle long before the drag is over — and by
+            // the WINDOW rather than the root element, because the root is not
+            // "hovered" while the pointer is over anything that blocks it (a
+            // row's ✎, the menu), and a release there was never heard.
+            .child(crate::widgets::follow_pointer(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if this.dragging.is_some() {
                     this.board_drag_to((f32::from(ev.position.x), f32::from(ev.position.y)));
                     cx.notify();
@@ -16405,9 +18423,7 @@ impl Render for Workspace {
                     }
                     cx.notify();
                 }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
+            }),
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
                     if let Some(tab) = this.dragging.take() {
                         if let Some(b) = this.board_mut(tab) {
@@ -16420,7 +18436,7 @@ impl Render for Workspace {
                         cx.notify();
                     }
                 }),
-            )
+            ))
             .flex()
             .flex_col()
             .size_full()
@@ -16463,15 +18479,9 @@ impl Render for Workspace {
                 // three-pixel strip immediately and a drag that ended there
                 // would be a drag nobody could finish.
                 .children((!self.panel_hidden).then(|| {
-                    div()
-                        .id("panel-grip")
-                        .w(px(3.0))
-                        .h_full()
-                        .flex_none()
-                        .bg(t.divider())
-                        .hover(|d| d.bg(t.accent()))
-                        .cursor_col_resize()
-                        .hover(|d| d.bg(t.accent()))
+                    // No line of its own: the panel's border beside it IS the
+                    // seam, and two would be a seam two lines thick.
+                    crate::widgets::grip(t, "panel-grip", false)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
@@ -16536,20 +18546,20 @@ impl Render for Workspace {
         .children(self.busy_el(cx))
         .children(self.ddl_el(cx))
         .children(self.toasts_el(cx))
-        // A click ANYWHERE ELSE closes the menu. The menu itself `occlude`s, so
-        // this never fires for a click on one of its own lines — without that,
-        // choosing an item would close the menu before the item ran.
-        .when(self.menu.is_some(), |d| {
-            d.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.menu = None;
-                    cx.notify();
-                }),
-            )
-        })
         .children(self.menu_el(cx))
         .children(self.palette_el(cx))
+    }
+}
+
+/// A value pretty-printed with an indent of `pad` — `to_string_pretty` is
+/// fixed at two spaces, so the formatter is handed the exact run to use.
+fn pretty_with(v: &Value, pad: &str) -> String {
+    let mut buf = Vec::new();
+    let fmt = serde_json::ser::PrettyFormatter::with_indent(pad.as_bytes());
+    let mut ser = serde_json::Serializer::with_formatter(&mut buf, fmt);
+    match serde::Serialize::serialize(v, &mut ser) {
+        Ok(()) => String::from_utf8(buf).unwrap_or_else(|_| "{}".into()),
+        Err(_) => "{}".into(),
     }
 }
 
@@ -16563,4 +18573,46 @@ impl Render for Workspace {
 fn jump_y(handle: &gpui::ScrollHandle, y: f32, top: f32, track: f32, total: f32, max: f32) {
     let to = crate::workspace::hbar_offset(y, top, track, total, max);
     handle.set_offset(gpui::point(handle.offset().x, px(to)));
+}
+
+impl Workspace {
+    /// The environment tag a saved connection carries (`spec.env`), if any.
+    fn env_of(&self, name: &str) -> Option<&str> {
+        self.saved
+            .iter()
+            .find(|c| c.name == name)
+            .and_then(|c| c.spec.get("env"))
+            .and_then(Value::as_str)
+            .filter(|e| !e.is_empty())
+    }
+}
+
+/// The status line once the engine has said who it is.
+fn hello_line(lang: Lang, hello: &lode_proto::Hello) -> String {
+    lang.fill(
+        "engine.hello",
+        &[
+            ("name", &hello.engine.as_deref().unwrap_or("engine")),
+            ("version", &hello.version.as_deref().unwrap_or("?")),
+            ("proto", &hello.proto),
+            ("drivers", &hello.drivers.len()),
+        ],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every changeable key has its words in the catalogue, in both
+    /// languages: a key added to the table and not to `KEYMAP_WORDS` would be
+    /// listed in English in a Bulgarian settings window.
+    #[test]
+    fn every_key_has_its_words() {
+        for (_, label, name, _) in KEYMAP {
+            let key = KEYMAP_WORDS.iter().find(|(n, _)| n == name).map(|(_, k)| *k);
+            let key = key.unwrap_or_else(|| panic!("{name} has no entry in KEYMAP_WORDS"));
+            assert_eq!(crate::i18n::Lang::English.tr(key), *label, "{name}: the English is the table's");
+        }
+    }
 }

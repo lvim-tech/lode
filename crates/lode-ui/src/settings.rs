@@ -153,46 +153,62 @@ impl Category {
         }
     }
 
-    pub fn title(self) -> &'static str {
+    /// The catalogue keys for the words above, so the window draws them in
+    /// its own language. `title` and `blurb` stay English: they are what a
+    /// test reads, and what a search ALSO matches (beside the translation).
+    pub fn title_key(self) -> &'static str {
         match self {
-            Category::General => "General",
-            Category::Keys => "Keybindings",
-            Category::Audit => "Audit",
-            Category::Tunnels => "SSH tunnels",
-            Category::Proxies => "Proxies",
-            Category::Access => "Auth profiles",
-            Category::Keyring => "Keyring",
-            Category::Hooks => "Hooks",
-            Category::Drivers => "Drivers",
-            Category::Rpc => "RPC services",
-            Category::Mcp => "MCP policies",
-            Category::About => "About",
+            Category::General => "cat.general.title",
+            Category::Keys => "cat.keys.title",
+            Category::Audit => "cat.audit.title",
+            Category::Tunnels => "cat.tunnels.title",
+            Category::Proxies => "cat.proxies.title",
+            Category::Access => "cat.access.title",
+            Category::Keyring => "cat.keyring.title",
+            Category::Hooks => "cat.hooks.title",
+            Category::Drivers => "cat.drivers.title",
+            Category::Rpc => "cat.rpc.title",
+            Category::Mcp => "cat.mcp.title",
+            Category::About => "cat.about.title",
         }
     }
 
-    /// One sentence saying what this page is for, shown above its content.
-    pub fn blurb(self) -> &'static str {
+    pub fn blurb_key(self) -> &'static str {
         match self {
-            Category::General => "The theme, the sizes, the language and what the window remembers.",
-            Category::Keys => "What the keyboard does.",
-            Category::Audit => "What the engine records, and how much of it.",
-            Category::Tunnels => {
-                "Reusable bastion and jump-host tunnels. Connections pick one in their Access tab."
-            }
-            Category::Proxies => "HTTP and SOCKS proxies. Connections pick one in their Access tab.",
-            Category::Access => "Reusable sign-ins for secrets, parameters and SSO.",
-            Category::Keyring => {
-                "The wallet this machine keeps its secrets in \u{2014} the same one the Neovim \
-                 client uses."
-            }
-            Category::Hooks => "Commands, scripts and Lua that run around connect and disconnect.",
-            Category::Drivers => "What each driver can do, and the settings it declares.",
-            Category::Rpc => {
-                "External drivers the engine starts over RPC. Changes apply after a restart."
-            }
-            Category::Mcp => "What each role may run through MCP, per execution class.",
-            Category::About => "Versions, paths and what is loaded.",
+            Category::General => "cat.general.blurb",
+            Category::Keys => "cat.keys.blurb",
+            Category::Audit => "cat.audit.blurb",
+            Category::Tunnels => "cat.tunnels.blurb",
+            Category::Proxies => "cat.proxies.blurb",
+            Category::Access => "cat.access.blurb",
+            Category::Keyring => "cat.keyring.blurb",
+            Category::Hooks => "cat.hooks.blurb",
+            Category::Drivers => "cat.drivers.blurb",
+            Category::Rpc => "cat.rpc.blurb",
+            Category::Mcp => "cat.mcp.blurb",
+            Category::About => "cat.about.blurb",
         }
+    }
+
+    pub fn section_key(self) -> Option<&'static str> {
+        match self.section()? {
+            "GENERAL" => Some("cat.sec.general"),
+            "NETWORK" => Some("cat.sec.network"),
+            "CONNECTIONS" => Some("cat.sec.connections"),
+            _ => Some("cat.sec.mcp"),
+        }
+    }
+
+    /// The ENGLISH title, from the catalogue: an id, and a second thing a
+    /// search matches beside the translation. Not written here a second time,
+    /// so the two cannot drift apart.
+    pub fn title(self) -> &'static str {
+        crate::i18n::Lang::English.tr(self.title_key())
+    }
+
+    /// The English sentence saying what this page is for (see `title`).
+    pub fn blurb(self) -> &'static str {
+        crate::i18n::Lang::English.tr(self.blurb_key())
     }
 
     /// The words a search should match, beyond the title — so looking for
@@ -240,6 +256,18 @@ pub struct SettingsWindow {
     editing_key: Option<String>,
     /// The field the new keystroke is typed into.
     key_input: Entity<TextInput>,
+    /// The key RECORDER: while a row is being changed, the keystroke pressed
+    /// is taken as the answer, before any binding can act on it. It used to
+    /// be a box the key's NAME was typed into, and `ctrl-shift-k` had to be
+    /// spelled the way gpui spells it.
+    _recorder: gpui::Subscription,
+    /// The installed fonts, sorted, asked for ONCE per window: the text
+    /// system was asked for every font on the machine on every frame the
+    /// font list was open.
+    font_cache: std::cell::RefCell<Option<Vec<String>>>,
+    /// Which fonts carry this window's icons, as they are asked about — a
+    /// measurement per font, which was made again on every frame.
+    glyph_cache: std::cell::RefCell<std::collections::HashMap<String, bool>>,
     /// What the wallet said when last asked.
     wallet: Wallet,
     /// What came back from the last unlock or create.
@@ -269,6 +297,7 @@ pub struct SettingsWindow {
 }
 
 impl SettingsWindow {
+    #[allow(clippy::too_many_arguments)] // one per thing the window is opened with, as `ConnectionForm::new`
     pub fn new(
         workspace: WeakEntity<Workspace>,
         look: crate::widgets::Look,
@@ -299,6 +328,27 @@ impl SettingsWindow {
             }
         })
         .detach();
+        let recorder = {
+            let me = cx.weak_entity();
+            let focus = key_input.read(cx).focus_handle.clone();
+            cx.intercept_keystrokes(move |ev, window, cx| {
+                // Only the recorder's own box, in this window: the
+                // interceptor sees every key of every window.
+                if !focus.is_focused(window) {
+                    return;
+                }
+                let Some(me) = me.upgrade() else { return };
+                if me.read(cx).editing_key.is_none() {
+                    return;
+                }
+                let k = ev.keystroke.clone();
+                if crate::settings::is_modifier_only(&k.key) {
+                    return;
+                }
+                cx.stop_propagation();
+                me.update(cx, |this, cx| this.record_key(&k, cx));
+            })
+        };
         let driver_shown = drivers.first().map(|d| d.kind.clone());
         SettingsWindow {
             workspace,
@@ -314,6 +364,9 @@ impl SettingsWindow {
             font_pick: None,
             font_filter,
             key_input,
+            _recorder: recorder,
+            font_cache: Default::default(),
+            glyph_cache: Default::default(),
             pass_input,
             wallet: Wallet::default(),
             wallet_said: None,
@@ -400,6 +453,8 @@ impl SettingsWindow {
                     || c.title().to_lowercase().contains(&n)
                     || c.blurb().to_lowercase().contains(&n)
                     || c.keywords().contains(&n)
+                    || self.look.lang.tr(c.title_key()).to_lowercase().contains(&n)
+                    || self.look.lang.tr(c.blurb_key()).to_lowercase().contains(&n)
             })
             .collect()
     }
@@ -419,13 +474,13 @@ impl Render for SettingsWindow {
                 .h_full()
                 .bg(t.panel())
                 .border_r_1()
-                .border_color(t.border())
+                .border_color(t.border_subtle())
         });
         for c in Category::all() {
             if !shown.contains(&c) {
                 continue;
             }
-            if let Some(sec) = c.section() {
+            if let Some(sec) = c.section_key().map(|k| self.tr(k)) {
                 side = side.child(
                     div()
                         .px_2()
@@ -445,10 +500,10 @@ impl Render for SettingsWindow {
                     .cursor_pointer()
                     .text_size(ms.small())
                     .text_color(if on { t.fg() } else { t.muted() })
-                    .when(on, |d| d.bg(t.selected_mark()).border_l_3().border_color(t.accent()))
-                    .when(!on, |d| d.border_l_3().border_color(t.panel()))
+                    .when(on, |d| d.bg(t.selected_mark()))
+                    .map(|d| crate::widgets::edge(d, &t, on))
                     .hover(|d| d.bg(t.hover_mark()))
-                    .child(c.title())
+                    .child(self.tr(c.title_key()))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.category = c;
                         cx.notify();
@@ -473,13 +528,13 @@ impl Render for SettingsWindow {
                 div()
                     .text_size(ms.heading())
                     .text_color(t.fg())
-                    .child(self.category.title()),
+                    .child(self.tr(self.category.title_key())),
             )
             .child(
                 div()
                     .text_size(ms.small())
                     .text_color(t.muted())
-                    .child(self.category.blurb()),
+                    .child(self.tr(self.category.blurb_key())),
             )
             .child(self.page(cx));
 
@@ -493,7 +548,7 @@ impl Render for SettingsWindow {
             .flex_none()
             .bg(t.panel())
             .border_b_1()
-            .border_color(t.border())
+            .border_color(t.border_subtle())
             .child(div().flex_1().text_size(ms.body()).child(self.search.clone()))
             // The theme filter lives up here with it, on the one page that has
             // a list long enough to need filtering. Up here because a field
@@ -518,7 +573,7 @@ impl Render for SettingsWindow {
             .py_2()
             .flex_none()
             .border_t_1()
-            .border_color(t.border())
+            .border_color(t.border_subtle())
             .child(
                 btn(&t, ms, "settings-close", self.tr("settings.close"), Btn::Secondary).on_click(
                     cx.listener(|this, _, window: &mut Window, cx| this.leave(window, cx)),
@@ -568,7 +623,7 @@ impl SettingsWindow {
         div()
             .flex()
             .gap_2()
-            .py(px(1.0))
+            .py(px(ms.row_pad()))
             .child(
                 div()
                     .w(px(ms.base() * 13.0))
@@ -662,7 +717,7 @@ impl SettingsWindow {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .py(px(1.0))
+                    .py(px(ms.row_pad()))
                     .cursor_pointer()
                     .hover(|d| d.bg(t.hover_mark()))
                     .child(
@@ -689,7 +744,7 @@ impl SettingsWindow {
         if let Some(wanted) = asked {
             row = row.child(
                 div().text_size(ms.tiny()).text_color(t.warning()).child(SharedString::from(
-                    format!("{wanted} is not installed \u{2014} using {now}"),
+                    self.look.lang.fill("settings.font_missing", &[("wanted", &wanted), ("now", &now)]),
                 )),
             );
         }
@@ -706,13 +761,20 @@ impl SettingsWindow {
     fn font_list(&self, which: &'static str, cx: &mut Context<Self>) -> gpui::Div {
         let (t, ms) = (&self.theme, self.scale);
         let needle = self.font_filter.read(cx).text().trim().to_lowercase();
-        let all = cx.text_system().all_font_names();
-        let mut names: Vec<String> = all
+        let all = self
+            .font_cache
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                let mut all = cx.text_system().all_font_names();
+                all.sort();
+                all.dedup();
+                all
+            })
+            .clone();
+        let names: Vec<String> = all
             .into_iter()
             .filter(|n| needle.is_empty() || n.to_lowercase().contains(&needle))
             .collect();
-        names.sort();
-        names.dedup();
         let shown = names.len();
         let now = if which == "icon" {
             self.look.icon_family.clone()
@@ -720,13 +782,18 @@ impl SettingsWindow {
             self.look.font_family.clone()
         };
         let mut list = crate::widgets::scroll(SharedString::from(format!("fonts-{which}")))
-            .outer(|d| d.max_h(px(ms.base() * 18.0)).border_1().border_color(t.border()));
+            .outer(|d| d.max_h(px(ms.base() * 18.0)).border_1().border_color(t.border_subtle()));
         for n in names.into_iter().take(400) {
             let on = n == now;
             // Only for the ICON list, and only then: asking the text system
             // about every installed font is a measurement per font, and the
             // text list does not need the answer.
-            let bare = which == "icon" && !crate::app::covers_all_glyphs(cx, &n);
+            let bare = which == "icon"
+                && !*self
+                    .glyph_cache
+                    .borrow_mut()
+                    .entry(n.clone())
+                    .or_insert_with(|| crate::app::covers_all_glyphs(cx, &n));
             let name = n.clone();
             list = list.child(
                 div()
@@ -735,7 +802,7 @@ impl SettingsWindow {
                     .items_center()
                     .gap_2()
                     .px_2()
-                    .py(px(1.0))
+                    .py(px(ms.row_pad()))
                     .cursor_pointer()
                     .hover(|d| d.bg(t.hover_mark()))
                     .when(on, |d| d.bg(t.selected_mark()))
@@ -778,7 +845,7 @@ impl SettingsWindow {
             .gap_1()
             .py_1()
             .child(div().text_size(ms.body()).child(self.font_filter.clone()))
-            .child(self.note(format!("{shown} installed")))
+            .child(self.note(self.look.lang.fill("settings.n_installed", &[("n", &shown)])))
             .child(list)
     }
 
@@ -811,7 +878,7 @@ impl SettingsWindow {
     fn wallet_do(&mut self, what: &'static str, cx: &mut Context<Self>) {
         let pass = self.pass_input.read(cx).text().to_string();
         if what != "lock" && pass.is_empty() {
-            self.wallet_said = Some("a passphrase is needed".into());
+            self.wallet_said = Some(self.tr("settings.passphrase_needed").to_string());
             cx.notify();
             return;
         }
@@ -856,6 +923,23 @@ impl SettingsWindow {
             )
             .child(self.note(why.into()))
             .on_click(cx.listener(move |this, _, window, cx| press(this, window, cx)))
+    }
+
+    /// A key was PRESSED while a row is being changed.
+    ///
+    /// Escape leaves the key as it was (and does not close the window, which
+    /// it would otherwise); backspace or delete on its own puts the default
+    /// back; anything else is the new key.
+    fn record_key(&mut self, k: &gpui::Keystroke, cx: &mut Context<Self>) {
+        let bare = !(k.modifiers.control || k.modifiers.alt || k.modifiers.shift || k.modifiers.platform);
+        match k.key.as_str() {
+            "escape" if bare => {
+                self.editing_key = None;
+                cx.notify();
+            }
+            "backspace" | "delete" if bare => self.commit_key(String::new(), cx),
+            _ => self.commit_key(k.unparse(), cx),
+        }
     }
 
     /// The new keystroke was typed. Hand it to the workspace, which owns the
@@ -906,7 +990,7 @@ impl SettingsWindow {
             Category::Drivers => {
                 // Nothing new is written here: every one of these is already
                 // declared by the driver and has never been shown anywhere.
-                out = out.child(self.note(format!("{} drivers are registered.", self.drivers.len())));
+                out = out.child(self.note(self.look.lang.fill("settings.n_drivers", &[("n", &self.drivers.len())])));
                 let mut names = div().flex().flex_wrap().gap_1().py_1();
                 for d in &self.drivers {
                     let on = self.driver_shown.as_deref() == Some(d.kind.as_str());
@@ -933,7 +1017,7 @@ impl SettingsWindow {
                 {
                     out = out.child(self.row(self.tr("ui.driver"), d.kind.clone()));
                     out = out.child(self.row(
-                        "Default port",
+                        self.tr("settings.default_port"),
                         d.default_port.map(|p| p.to_string()).unwrap_or_else(|| "—".into()),
                     ));
                     out = out.child(self.row(self.tr("ui.parameters"), format!("{}", d.params.len())));
@@ -943,19 +1027,19 @@ impl SettingsWindow {
                     let c = &d.caps;
                     let mut chips = div().flex().flex_wrap().gap_1().py_1();
                     for (label, on) in [
-                        ("SQL", c.sql),
-                        ("Schemas", c.schemas),
-                        ("Multiple databases", c.multi_db),
-                        ("Key/value", c.kv),
-                        ("SSH tunnel", c.tunnel),
-                        ("SSL/TLS", c.tls),
-                        ("Cancel a query", c.cancel),
-                        ("Indexes", c.indexes),
-                        ("Show DDL", c.ddl),
-                        ("Edit a row", c.edit),
-                        ("Instance metrics", c.metrics),
+                        ("cap.sql", c.sql),
+                        ("cap.schemas", c.schemas),
+                        ("cap.multi_db", c.multi_db),
+                        ("cap.kv", c.kv),
+                        ("cap.tunnel", c.tunnel),
+                        ("cap.tls", c.tls),
+                        ("cap.cancel", c.cancel),
+                        ("cap.indexes", c.indexes),
+                        ("cap.ddl", c.ddl),
+                        ("cap.edit", c.edit),
+                        ("cap.metrics", c.metrics),
                     ] {
-                        chips = chips.child(self.chip(label, on));
+                        chips = chips.child(self.chip(self.look.lang.tr(label), on));
                     }
                     out = out.child(chips);
                     out = out.child(self.note(
@@ -1010,7 +1094,7 @@ impl SettingsWindow {
                 // without hunting, short enough that what is under it is
                 // still on screen.
                 let mut list = crate::widgets::scroll("theme-list")
-                    .outer(|d| d.max_h(px(ms.base() * 20.0)).border_1().border_color(t.border()))
+                    .outer(|d| d.max_h(px(ms.base() * 20.0)).border_1().border_color(t.border_subtle()))
                     .rows(|d| d.py_1());
                 for name in &names {
                     let on = *name == a.theme_name;
@@ -1022,7 +1106,7 @@ impl SettingsWindow {
                             .items_center()
                             .gap_1()
                             .px_1()
-                            .py(px(1.0))
+                            .py(px(ms.row_pad()))
                             .cursor_pointer()
                             .hover(|d| d.bg(t.hover_mark()))
                             .when(on, |d| d.bg(t.selected_mark()))
@@ -1049,9 +1133,9 @@ impl SettingsWindow {
                 }
                 out = out.child(list);
                 if names.is_empty() && !a.themes.is_empty() {
-                    out = out.child(self.note(format!(
-                        "no theme matches \"{}\"",
-                        self.theme_filter.read(cx).text().trim()
+                    out = out.child(self.note(self.look.lang.fill(
+                        "settings.no_theme_matches",
+                        &[("filter", &self.theme_filter.read(cx).text().trim())],
                     )));
                 }
 
@@ -1181,14 +1265,15 @@ impl SettingsWindow {
                         .child(self.icon("\u{f1c0}", t.muted()))
                         .child(self.icon("\u{f013}", t.accent())),
                 );
-                out = out.child(self.note(format!(
-                    "every size comes off the text size — headings {}, body {}, small {}, a grid \
-                     row {}, and the rail is {} px wide",
-                    f32::from(ms.heading()),
-                    f32::from(ms.body()),
-                    f32::from(ms.small()),
-                    ms.row_h(),
-                    ms.rail_w()
+                out = out.child(self.note(self.look.lang.fill(
+                    "settings.sizes",
+                    &[
+                        ("heading", &f32::from(ms.heading())),
+                        ("body", &f32::from(ms.body())),
+                        ("small", &f32::from(ms.small())),
+                        ("row", &ms.row_h()),
+                        ("rail", &ms.rail_w()),
+                    ],
                 )));
 
                 // ── the language ────────────────────────────────────────────
@@ -1245,13 +1330,10 @@ impl SettingsWindow {
                     (self.proxies.clone(), "proxy")
                 };
                 if rows.is_empty() {
-                    out = out.child(self.note(format!(
-                        "No saved {kind}s yet — build one in a connection's Access tab and press \
-                         \"save as profile\"."
-                    )));
+                    out = out.child(self.note(self.look.lang.fill("settings.no_profiles", &[("kind", &kind)])));
                 }
                 out = out.child(
-                    btn(&t, ms, format!("prof-new-{kind}"), format!("+  new {kind}"), Btn::Secondary)
+                    btn(&t, ms, format!("prof-new-{kind}"), self.look.lang.fill("settings.new_profile", &[("kind", &kind)]), Btn::Secondary)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let _ =
                                 this.workspace.update(cx, |w, cx| w.open_profile(kind, None, cx));
@@ -1266,7 +1348,7 @@ impl SettingsWindow {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .py(px(1.0))
+                            .py(px(ms.row_pad()))
                             .child(
                                 div()
                                     .flex_1()
@@ -1284,7 +1366,7 @@ impl SettingsWindow {
                                         div()
                                             .text_size(ms.tiny())
                                             .text_color(t.muted())
-                                            .child(SharedString::from(r.summary_of(kind))),
+                                            .child(SharedString::from(r.summary_of(kind, self.look.lang))),
                                     ),
                             )
                             .child({
@@ -1312,22 +1394,18 @@ impl SettingsWindow {
                             }),
                     );
                     if !users.is_empty() {
-                        out = out.child(self.note(format!(
-                            "used by {}: {}",
-                            users.len(),
-                            users.join(", ")
+                        out = out.child(self.note(self.look.lang.fill(
+                            "settings.used_by",
+                            &[("n", &users.len()), ("users", &users.join(", "))],
                         )));
                     }
                     if self.confirm_rm.as_ref() == Some(&(kind, r.name.clone())) {
                         let why = if users.is_empty() {
-                            format!("Remove \"{}\"? Nothing points at it.", r.name)
+                            self.look.lang.fill("settings.remove_unused", &[("name", &r.name)])
                         } else {
-                            format!(
-                                "Remove \"{}\"? {} connection(s) point at it and would stop \
-                                 connecting: {}",
-                                r.name,
-                                users.len(),
-                                users.join(", ")
+                            self.look.lang.fill(
+                                "settings.remove_used",
+                                &[("name", &r.name), ("n", &users.len()), ("names", &users.join(", "))],
                             )
                         };
                         out = out.child(
@@ -1380,8 +1458,8 @@ impl SettingsWindow {
                 out = out.child(self.row(self.tr("ui.binary"), f.engine_binary.clone()));
                 out = out.child(self.head(self.tr("ui.the_store")));
                 out = out.child(self.row(
-                    "State",
-                    if f.store_ok { "open" } else { "NOT available" },
+                    self.tr("settings.state"),
+                    if f.store_ok { self.tr("settings.store_open") } else { self.tr("settings.store_missing") },
                 ));
                 out = out.child(self.row(self.tr("ui.path"), f.store_path.clone()));
                 out = out.child(self.note(
@@ -1392,15 +1470,27 @@ impl SettingsWindow {
                 out = out.child(self.note(
                     self.tr("settings.keys_howto"),
                 ));
+                out = out.child(
+                    div().flex().child(
+                        btn(&t, ms, "keys-reset-all", self.tr("settings.keys_reset_all"), Btn::Quiet).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.editing_key = None;
+                                let _ = this.workspace.update(cx, |w, cx| w.reset_key_overrides(cx));
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+                );
                 // From the SAME table the bindings come from — it was written
                 // out twice, with a test to stop the two disagreeing, and one
                 // table cannot disagree with itself.
                 let mut group = "";
-                for (g, label, name, default) in crate::app::KEYMAP {
+                for (g, _label, name, default) in crate::app::KEYMAP {
                     if *g != group {
                         group = g;
-                        out = out.child(self.head(*g));
+                        out = out.child(self.head(crate::app::keymap_group(self.look.lang, g)));
                     }
+                    let label = crate::app::keymap_label(self.look.lang, name);
                     let now = self
                         .look
                         .keys
@@ -1415,14 +1505,14 @@ impl SettingsWindow {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .py(px(1.0))
+                                .py(px(ms.row_pad()))
                                 .child(
                                     div()
                                         .w(px(ms.base() * 13.0))
                                         .flex_none()
                                         .text_size(ms.small())
                                         .text_color(t.accent())
-                                        .child(SharedString::from(*label)),
+                                        .child(SharedString::from(label.clone())),
                                 )
                                 .child(
                                     div()
@@ -1440,7 +1530,7 @@ impl SettingsWindow {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .py(px(1.0))
+                            .py(px(ms.row_pad()))
                             .cursor_pointer()
                             .hover(|d| d.bg(t.hover_mark()))
                             .child(
@@ -1449,7 +1539,7 @@ impl SettingsWindow {
                                     .flex_none()
                                     .text_size(ms.small())
                                     .text_color(t.muted())
-                                    .child(SharedString::from(*label)),
+                                    .child(SharedString::from(label.clone())),
                             )
                             .child(
                                 div()
@@ -1461,14 +1551,18 @@ impl SettingsWindow {
                                     // place somebody is looking.
                                     .text_color(if changed { t.accent() } else { t.fg() })
                                     .child(SharedString::from(if changed {
-                                        format!("{now}   (was {default})")
+                                        self.look.lang.fill("settings.key_was", &[("now", &now), ("default", default)])
                                     } else {
                                         now.to_string()
                                     })),
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 this.editing_key = Some(whose.clone());
                                 this.key_input.update(cx, |i, cx| i.set_text("", cx));
+                                // The box takes the keyboard at once: a row
+                                // that opened a box and left the focus where
+                                // it was took the next key somewhere else.
+                                window.focus(&this.key_input.read(cx).focus_handle);
                                 cx.notify();
                             })),
                     );
@@ -1477,14 +1571,12 @@ impl SettingsWindow {
             Category::Audit => {
                 let f = &self.facts;
                 out = out.child(self.row(self.tr("ui.keeping"), match f.audit_mode.as_str() {
-                    "shape" => "the SHAPE of each statement, not its text",
-                    "off" => "no statement text at all",
-                    _ => "the whole statement, with credentials redacted",
+                    "shape" => self.tr("settings.audit_shape"),
+                    "off" => self.tr("settings.audit_off"),
+                    _ => self.tr("settings.audit_full"),
                 }));
                 out = out.child(self.note(
-                    "$LODE_AUDIT_STATEMENTS chooses this, and the engine reads it at startup: \
-                     `full` (the default), `shape`, or `off`. It is the ENGINE's setting, not this \
-                     window's — a client that could turn the record down would not be a record.",
+                    self.tr("settings.audit_env"),
                 ));
                 out = out.child(self.note(
                     self.tr("settings.audit_what"),
@@ -1504,12 +1596,12 @@ impl SettingsWindow {
                     out = out.child(self.row(
                         name.clone(),
                         if *ok {
-                            format!("loaded as `{kind}`")
+                            self.look.lang.fill("settings.loaded_as", &[("kind", kind)])
                         } else {
                             // WHY it is absent. Without this an installed
                             // driver that failed to describe itself is simply
                             // missing, which is a mystery rather than a fault.
-                            format!("NOT loaded \u{2014} {why}")
+                            self.look.lang.fill("settings.not_loaded", &[("why", why)])
                         },
                     ));
                 }
@@ -1535,15 +1627,15 @@ impl SettingsWindow {
                 match (w.reachable, w.exists, w.locked) {
                     (false, _, _) => {
                         out = out.child(self.row(
-                            "The agent",
-                            w.why.clone().unwrap_or_else(|| "not reachable".into()),
+                            self.tr("ui.the_agent"),
+                            w.why.clone().unwrap_or_else(|| self.tr("settings.agent_unreachable").to_string()),
                         ));
                         out = out.child(self.note(
                             self.tr("settings.wallet_agent"),
                         ));
                     }
                     (true, false, _) => {
-                        out = out.child(self.row(self.tr("ui.the_agent"), "running, with no wallet yet"));
+                        out = out.child(self.row(self.tr("ui.the_agent"), self.tr("settings.wallet_empty")));
                         out = out.child(self.note(
                             self.tr("settings.wallet_passphrase"),
                         ));
@@ -1611,9 +1703,8 @@ impl SettingsWindow {
                     self.tr("settings.secret_as_typed"),
                 ));
                 out = out.child(self.tickbox(
-                    "Refuse to save a secret as plain text",
-                    "The connection window will not save a literal password \u{2014} it has to \
-                     come from this wallet, the environment, or a command.",
+                    self.tr("settings.refuse_literal"),
+                    self.tr("settings.refuse_literal_note"),
                     self.look.secrets_only_from_a_source,
                     |this, _, cx| {
                         let _ = this.workspace.update(cx, |w, cx| w.toggle_literal_secrets(cx));
@@ -1636,7 +1727,7 @@ impl SettingsWindow {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .py(px(1.0))
+                            .py(px(ms.row_pad()))
                             .child(
                                 div()
                                     .w(px(ms.base() * 13.0))
@@ -1712,6 +1803,12 @@ impl SettingsWindow {
         }
         out.into_any_element()
     }
+}
+
+/// A key that is only a MODIFIER, on its way to being part of a keystroke.
+/// The recorder waits for the key it modifies.
+pub(crate) fn is_modifier_only(key: &str) -> bool {
+    matches!(key, "shift" | "control" | "ctrl" | "alt" | "platform" | "super" | "cmd" | "function" | "fn" | "capslock")
 }
 
 #[cfg(test)]
@@ -1830,14 +1927,14 @@ mod tests {
             name: "bastion".into(),
             spec: json!({ "host": "jump.example", "user": "ops", "auth": { "kind": "agent" } }),
         };
-        assert_eq!(tunnel.summary_of("tunnel"), "ops@jump.example:22 · agent");
+        assert_eq!(tunnel.summary_of("tunnel", crate::i18n::Lang::English), "ops@jump.example:22 · agent");
 
         // The same spec read as a proxy: no user, no 22.
         let proxy = ProfileRow {
             name: "office".into(),
             spec: json!({ "host": "socks.example", "port": 1080, "kind": "socks5" }),
         };
-        assert_eq!(proxy.summary_of("proxy"), "socks5 · socks.example:1080");
+        assert_eq!(proxy.summary_of("proxy", crate::i18n::Lang::English), "socks5 · socks.example:1080");
 
         // A proxy saved without a port SAYS so. Showing `:1080` would hide an
         // unfinished profile behind a plausible number.
@@ -1845,12 +1942,12 @@ mod tests {
             name: "half".into(),
             spec: json!({ "host": "socks.example", "kind": "http" }),
         };
-        assert_eq!(no_port.summary_of("proxy"), "http · socks.example (no port)");
+        assert_eq!(no_port.summary_of("proxy", crate::i18n::Lang::English), "http · socks.example (no port)");
 
         // Nothing at all is still an answer.
         let empty = ProfileRow { name: "x".into(), spec: json!({}) };
-        assert_eq!(empty.summary_of("proxy"), "—");
-        assert_eq!(empty.summary_of("tunnel"), "—");
+        assert_eq!(empty.summary_of("proxy", crate::i18n::Lang::English), "—");
+        assert_eq!(empty.summary_of("tunnel", crate::i18n::Lang::English), "—");
     }
 
     /// The four section headings group the eleven pages; every page sits under

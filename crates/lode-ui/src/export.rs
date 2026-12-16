@@ -39,12 +39,69 @@ impl Format {
 /// RFC 4180 quoting: a field is quoted when it holds the delimiter, a quote or a
 /// newline, and an inner quote is doubled. Without this a cell containing a
 /// comma turns one row into two columns and the file is quietly wrong.
+///
+/// An EMPTY text is quoted too (`""`), so it is not the same field as a NULL,
+/// which is written as nothing at all. They were indistinguishable, and they
+/// are different answers.
 fn csv_field(s: &str, delim: char) -> String {
-    if s.contains(delim) || s.contains('"') || s.contains('\n') || s.contains('\r') {
+    if s.is_empty() || s.contains(delim) || s.contains('"') || s.contains('\n') || s.contains('\r') {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_string()
     }
+}
+
+/// The byte-order mark a CSV starts with, so a spreadsheet reads it as UTF-8.
+/// Without it Excel opened Cyrillic as mojibake.
+const BOM: &str = "\u{feff}";
+
+/// A TEXT cell that a spreadsheet would take for a formula.
+///
+/// `=HYPERLINK(…)` in a cell somebody exported is a formula the person who
+/// opens the file runs; a leading `'` makes it text again. Only text: a
+/// negative NUMBER also starts with `-`, and is a number.
+fn defuse(v: &Value, text: String) -> String {
+    match v {
+        Value::String(_) if text.starts_with(['=', '+', '-', '@', '\t', '\r']) => format!("'{text}"),
+        _ => text,
+    }
+}
+
+/// One field of a row, as CSV or TSV.
+fn cell(v: Option<&Value>, delim: char) -> String {
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(v) => {
+            let text = cell_text(v).unwrap_or_default();
+            let text = if delim == ',' { defuse(v, text) } else { text };
+            csv_field(&text, delim)
+        }
+    }
+}
+
+/// The names a JSON object is keyed by: each column's own, and a second
+/// `id` becomes `id_2`. `SELECT a.id, b.id` has two columns of one name, and an
+/// object holds one of them — the other was silently dropped.
+pub fn unique_names(columns: &[Column]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(columns.len());
+    for c in columns {
+        let mut name = c.name.clone();
+        let mut n = 2;
+        while out.contains(&name) {
+            name = format!("{}_{n}", c.name);
+            n += 1;
+        }
+        out.push(name);
+    }
+    out
+}
+
+fn object(names: &[String], r: &[Value]) -> Value {
+    let mut m = serde_json::Map::new();
+    for (i, n) in names.iter().enumerate() {
+        m.insert(n.clone(), r.get(i).cloned().unwrap_or(Value::Null));
+    }
+    Value::Object(m)
 }
 
 /// Render the rows. A SQL NULL is an EMPTY field in CSV/TSV and a JSON `null` —
@@ -52,37 +109,65 @@ fn csv_field(s: &str, delim: char) -> String {
 pub fn render(columns: &[Column], rows: &[Vec<Value>], format: Format) -> String {
     match format {
         Format::Json => {
-            let objs: Vec<Value> = rows
-                .iter()
-                .map(|r| {
-                    let mut m = serde_json::Map::new();
-                    for (i, c) in columns.iter().enumerate() {
-                        m.insert(c.name.clone(), r.get(i).cloned().unwrap_or(Value::Null));
-                    }
-                    Value::Object(m)
-                })
-                .collect();
+            let names = unique_names(columns);
+            let objs: Vec<Value> = rows.iter().map(|r| object(&names, r)).collect();
             serde_json::to_string_pretty(&objs).unwrap_or_else(|_| "[]".into())
         }
         Format::Csv | Format::Tsv => {
             let delim = if format == Format::Csv { ',' } else { '\t' };
             let mut out = String::new();
-            let names: Vec<String> = columns.iter().map(|c| csv_field(&c.name, delim)).collect();
-            let _ = writeln!(out, "{}", names.join(&delim.to_string()));
+            if format == Format::Csv {
+                out.push_str(BOM);
+            }
+            let _ = writeln!(out, "{}", header(columns, delim));
             for r in rows {
-                let cells: Vec<String> = (0..columns.len())
-                    .map(|i| {
-                        r.get(i)
-                            .and_then(cell_text)
-                            .map(|s| csv_field(&s, delim))
-                            .unwrap_or_default()
-                    })
-                    .collect();
-                let _ = writeln!(out, "{}", cells.join(&delim.to_string()));
+                let _ = writeln!(out, "{}", line(columns, r, delim));
             }
             out
         }
     }
+}
+
+/// Where a path typed into the export row points.
+///
+/// `~/x.csv` is in the home folder, as everywhere else on this machine; it
+/// used to create a directory called `~` in whatever folder the window was
+/// started from. A RELATIVE path is in the home folder too, rather than in
+/// that folder, which for a desktop launcher is `/`. `~user` is refused rather
+/// than guessed at.
+///
+/// The error is a CATALOGUE KEY, not a sentence: this module draws nothing and
+/// knows no language, and the window that shows the refusal does.
+pub fn resolve_path(typed: &str, home: Option<&Path>) -> Result<std::path::PathBuf, &'static str> {
+    let t = typed.trim();
+    if t.is_empty() {
+        return Err("toast.name_file");
+    }
+    let home = || home.map(Path::to_path_buf).ok_or("export.no_home");
+    if t == "~" {
+        return Err("export.is_home");
+    }
+    if let Some(rest) = t.strip_prefix("~/") {
+        return Ok(home()?.join(rest));
+    }
+    if t.starts_with('~') {
+        return Err("path.other_home");
+    }
+    let p = Path::new(t);
+    if p.is_absolute() {
+        Ok(p.to_path_buf())
+    } else {
+        Ok(home()?.join(p))
+    }
+}
+
+/// The file written while an export is in progress, renamed over the real one
+/// only once it is complete — so a failure leaves the old file, or none, and
+/// never half of one.
+fn partial(path: &Path) -> std::path::PathBuf {
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".part");
+    path.with_file_name(name)
 }
 
 /// One line of CSV or TSV: the column NAMES.
@@ -101,12 +186,7 @@ fn header(columns: &[Column], delim: char) -> String {
 /// fewer separators, which would move every column after it.
 fn line(columns: &[Column], row: &[Value], delim: char) -> String {
     (0..columns.len())
-        .map(|i| {
-            row.get(i)
-                .and_then(cell_text)
-                .map(|s| csv_field(&s, delim))
-                .unwrap_or_default()
-        })
+        .map(|i| cell(row.get(i), delim))
         .collect::<Vec<_>>()
         .join(&delim.to_string())
 }
@@ -129,8 +209,13 @@ pub struct Streaming {
     out: std::io::BufWriter<std::fs::File>,
     format: Format,
     columns: Vec<Column>,
+    /// The JSON keys — see `unique_names`.
+    names: Vec<String>,
     written: usize,
     path: std::path::PathBuf,
+    /// Set by `finish`. A writer dropped without it is an export that failed,
+    /// and its `.part` file is removed.
+    done: bool,
 }
 
 impl Streaming {
@@ -141,20 +226,22 @@ impl Streaming {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let file = std::fs::File::create(path)?;
+        let file = std::fs::File::create(partial(path))?;
         let mut out = std::io::BufWriter::new(file);
         use std::io::Write;
         match format {
             Format::Json => write!(out, "[")?,
-            Format::Csv => writeln!(out, "{}", header(columns, ','))?,
+            Format::Csv => writeln!(out, "{BOM}{}", header(columns, ','))?,
             Format::Tsv => writeln!(out, "{}", header(columns, '\t'))?,
         }
         Ok(Streaming {
             out,
             format,
             columns: columns.to_vec(),
+            names: unique_names(columns),
             written: 0,
             path: path.to_path_buf(),
+            done: false,
         })
     }
 
@@ -179,11 +266,7 @@ impl Streaming {
                     if self.written > 0 {
                         write!(self.out, ",")?;
                     }
-                    let mut m = serde_json::Map::new();
-                    for (i, c) in self.columns.iter().enumerate() {
-                        m.insert(c.name.clone(), row.get(i).cloned().unwrap_or(Value::Null));
-                    }
-                    write!(self.out, "{}", Value::Object(m))?;
+                    write!(self.out, "{}", object(&self.names, row))?;
                 }
                 Format::Csv => writeln!(self.out, "{}", line(&self.columns, row, ','))?,
                 Format::Tsv => writeln!(self.out, "{}", line(&self.columns, row, '\t'))?,
@@ -200,7 +283,18 @@ impl Streaming {
             write!(self.out, "]")?;
         }
         self.out.flush()?;
+        self.out.get_ref().sync_all()?;
+        std::fs::rename(partial(&self.path), &self.path)?;
+        self.done = true;
         Ok(self.written)
+    }
+}
+
+impl Drop for Streaming {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = std::fs::remove_file(partial(&self.path));
+        }
     }
 }
 
@@ -211,7 +305,12 @@ pub fn write(path: &Path, columns: &[Column], rows: &[Vec<Value>], format: Forma
         }
     }
     let body = render(columns, rows, format);
-    std::fs::write(path, body.as_bytes())?;
+    // Whole or not at all: see `partial`.
+    let part = partial(path);
+    if let Err(e) = std::fs::write(&part, body.as_bytes()).and_then(|_| std::fs::rename(&part, path)) {
+        let _ = std::fs::remove_file(&part);
+        return Err(e.into());
+    }
     Ok(rows.len())
 }
 
@@ -319,12 +418,62 @@ mod tests {
         ];
         let out = render(&cols(), &rows, Format::Csv);
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines[0], "id,note");
+        assert_eq!(lines[0], "\u{feff}id,note", "a CSV says it is UTF-8");
         assert_eq!(lines[1], "1,plain");
         assert_eq!(lines[2], "2,\"has, comma\"");
         assert_eq!(lines[3], "3,\"has \"\"quote\"\"\"");
         assert_eq!(lines[4], "4,", "a NULL is an empty field");
         assert_eq!(lines[5], "5,NULL", "the STRING \"NULL\" is not a null");
+    }
+
+    /// An empty text is not a NULL, a formula is defused but a negative number
+    /// is not, and two columns of one name are both kept.
+    #[test]
+    fn a_spreadsheet_reads_back_what_was_there() {
+        let rows = vec![
+            vec![json!(1), json!("")],
+            vec![json!(-2), json!("=HYPERLINK(1)")],
+        ];
+        let out = render(&cols(), &rows, Format::Csv);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[1], "1,\"\"", "empty text is quoted, NULL is not");
+        assert_eq!(lines[2], "-2,'=HYPERLINK(1)");
+        let dup = vec![
+            Column { name: "id".into(), type_name: String::new(), kind: String::new() },
+            Column { name: "id".into(), type_name: String::new(), kind: String::new() },
+        ];
+        let j: Vec<serde_json::Map<String, Value>> =
+            serde_json::from_str(&render(&dup, &[vec![json!(1), json!(2)]], Format::Json)).unwrap();
+        assert_eq!((j[0]["id"].clone(), j[0]["id_2"].clone()), (json!(1), json!(2)));
+    }
+
+    /// `~/` is home, a relative path is under home, `~user` is refused.
+    #[test]
+    fn an_export_path_means_what_it_says() {
+        let h = Path::new("/home/me");
+        assert_eq!(resolve_path("~/x.csv", Some(h)).unwrap(), Path::new("/home/me/x.csv"));
+        assert_eq!(resolve_path("out/x.csv", Some(h)).unwrap(), Path::new("/home/me/out/x.csv"));
+        assert_eq!(resolve_path("/tmp/x.csv", Some(h)).unwrap(), Path::new("/tmp/x.csv"));
+        assert!(resolve_path("~bob/x.csv", Some(h)).is_err());
+        assert!(resolve_path("  ", Some(h)).is_err());
+        assert!(resolve_path("x.csv", None).is_err());
+    }
+
+    /// A failed export leaves no half file behind.
+    #[test]
+    fn an_unfinished_export_leaves_nothing() {
+        let dir = std::env::temp_dir().join(format!("lode-export-part-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("x.csv");
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut w = Streaming::new(&path, &cols(), Format::Csv).unwrap();
+            w.push(&[vec![json!(1), json!("a")]]).unwrap();
+            // dropped without `finish`
+        }
+        assert!(!path.exists());
+        assert!(!partial(&path).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

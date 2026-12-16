@@ -104,7 +104,24 @@ pub struct Session {
     pub font_size: Option<f32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The connections to write: the live ones, then every one still WAITING to
+/// come back, once each.
+///
+/// A connection restored from the last session that has not answered yet is
+/// still open as far as the person is concerned. Leaving it out of the file
+/// because it is not live is how a VPN that was down at start lost every tab
+/// on that connection, drafts and all.
+pub fn with_waiting(live: &[String], waiting: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = live.to_vec();
+    for w in waiting {
+        if !out.contains(w) {
+            out.push(w.clone());
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionTab {
     pub conn: String,
     /// The object this tab was opened on. Empty for a tab that was typed rather
@@ -159,9 +176,61 @@ pub fn path() -> Option<PathBuf> {
 
 pub fn load() -> Session {
     let Some(p) = path() else { return Session::default() };
-    let Ok(text) = std::fs::read_to_string(p) else { return Session::default() };
-    // A half-written file is a session not worth having, not a crash.
-    serde_json::from_str(&text).unwrap_or_default()
+    let Ok(text) = std::fs::read_to_string(&p) else { return Session::default() };
+    let (s, whole) = parse(&text);
+    if !whole {
+        // KEEP what could not be read. The next save writes over this file,
+        // and a session that did not parse used to be a session gone: every
+        // draft in it with it. A copy beside it is something to recover from.
+        let _ = std::fs::write(p.with_extension("json.bad"), &text);
+    }
+    s
+}
+
+/// Read a session, FIELD BY FIELD where the whole will not parse.
+///
+/// One field of the wrong type — written by a newer build, edited by hand —
+/// used to make the whole file `default`, and the next save then wrote that
+/// default over every remembered tab. Now each field that reads is kept, each
+/// one that does not is left at its default, and a tab that does not read is
+/// the one tab lost rather than all of them. The `bool` says whether the file
+/// read whole.
+pub fn parse(text: &str) -> (Session, bool) {
+    if let Ok(s) = serde_json::from_str::<Session>(text) {
+        return (s, true);
+    }
+    let Ok(serde_json::Value::Object(file)) = serde_json::from_str::<serde_json::Value>(text) else {
+        return (Session::default(), false);
+    };
+    let Ok(serde_json::Value::Object(mut good)) = serde_json::to_value(Session::default()) else {
+        return (Session::default(), false);
+    };
+    for (k, v) in file {
+        // The tabs one by one: the field is the list, and the list is what
+        // holds the drafts.
+        let v = if k == "tabs" {
+            match v {
+                serde_json::Value::Array(items) => serde_json::Value::Array(
+                    items
+                        .into_iter()
+                        .filter(|t| serde_json::from_value::<SessionTab>(t.clone()).is_ok())
+                        .collect(),
+                ),
+                other => other,
+            }
+        } else {
+            v
+        };
+        let before = good.insert(k.clone(), v);
+        if serde_json::from_value::<Session>(serde_json::Value::Object(good.clone())).is_err() {
+            match before {
+                Some(b) => good.insert(k, b),
+                None => good.remove(&k),
+            };
+        }
+    }
+    let s = serde_json::from_value(serde_json::Value::Object(good)).unwrap_or_default();
+    (s, false)
 }
 
 /// Write the session out.
@@ -172,6 +241,14 @@ pub fn load() -> Session {
 /// every theme change and on quit, which is exactly the shape that gets caught
 /// by a crash or a power cut partway through. A truncated `session.json` does
 /// not parse, and a session that does not parse is every open tab lost.
+///
+/// Three more things the first version did not:
+///   * the temporary file is THIS process's (`.{pid}.tmp`), so two windows
+///     saving at once do not write into one file and rename half of each;
+///   * it is flushed to the disk (`sync_all`) BEFORE the rename, or a power cut
+///     can leave the rename done and the contents not;
+///   * it is readable by its owner only. It holds SQL drafts, and a draft can
+///     hold anything a query can.
 pub fn save(s: &Session) {
     let Some(p) = path() else { return };
     if let Some(dir) = p.parent() {
@@ -180,8 +257,9 @@ pub fn save(s: &Session) {
         }
     }
     let Ok(text) = serde_json::to_string_pretty(s) else { return };
-    let tmp = p.with_extension("json.tmp");
-    if std::fs::write(&tmp, text).is_err() {
+    let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
+    if write_private(&tmp, text.as_bytes()).is_err() {
+        let _ = std::fs::remove_file(&tmp);
         return;
     }
     // If the rename fails the temporary file is left behind rather than the
@@ -191,9 +269,58 @@ pub fn save(s: &Session) {
     }
 }
 
+/// Create `path` readable by its owner only, write it and flush it to disk.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A connection that has not come back yet is written as well, after the
+    /// live ones and once.
+    #[test]
+    fn a_waiting_connection_is_still_remembered() {
+        let live = vec!["a".to_string(), "b".to_string()];
+        let waiting = vec!["b".to_string(), "vpn".to_string()];
+        assert_eq!(super::with_waiting(&live, &waiting), vec!["a", "b", "vpn"]);
+        assert_eq!(super::with_waiting(&[], &waiting), vec!["b", "vpn"]);
+    }
+
+    /// One field of the wrong type costs that field, and one bad tab costs
+    /// that tab — not the whole session.
+    #[test]
+    fn a_bad_field_does_not_cost_the_whole_session() {
+        let text = r#"{
+            "connections": ["a"],
+            "active": "not a number",
+            "theme": "Dark",
+            "tabs": [
+                {"conn": "a", "name": "", "kind": "", "title": "kept", "draft": "select 1"},
+                {"conn": 7}
+            ]
+        }"#;
+        let (s, whole) = parse(text);
+        assert!(!whole);
+        assert_eq!(s.connections, vec!["a"]);
+        assert_eq!(s.theme.as_deref(), Some("Dark"));
+        assert_eq!(s.active, 0, "the bad field is the default");
+        assert_eq!(s.tabs.len(), 1);
+        assert_eq!(s.tabs[0].draft, "select 1");
+        assert!(parse("{}").1);
+        assert!(!parse("not json").1);
+    }
 
     /// What `save` leaves on disk PARSES.
     ///
@@ -202,13 +329,12 @@ mod tests {
     /// exist at all and the read below would find nothing.
     #[test]
     fn what_save_writes_can_be_read_back() {
+        let _env = crate::env_lock();
         let dir = std::env::temp_dir().join(format!("lode-session-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::env::set_var("LODE_DATA_DIR", &dir);
 
-        let mut s = Session::default();
-        s.theme = Some("LvimBase_dark".into());
-        s.active = 2;
+        let s = Session { theme: Some("LvimBase_dark".into()), active: 2, ..Default::default() };
         save(&s);
 
         let p = path().expect("a path, with LODE_DATA_DIR set");
@@ -229,8 +355,7 @@ mod tests {
     /// every open tab lost.
     #[test]
     fn the_open_settings_groups_round_trip_by_name() {
-        let mut s = Session::default();
-        s.settings_open = Some(vec!["theme".into(), "language".into()]);
+        let s = Session { settings_open: Some(vec!["theme".into(), "language".into()]), ..Default::default() };
         let text = serde_json::to_string(&s).expect("writes");
         let back: Session = serde_json::from_str(&text).expect("reads");
         assert_eq!(

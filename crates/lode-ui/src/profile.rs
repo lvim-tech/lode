@@ -40,6 +40,9 @@ pub struct ProfileForm {
     lang: crate::i18n::Lang,
     /// The main window's text font — see `ConnectionForm::font_family`.
     font_family: String,
+    /// The icon font. The eye beside a secret is a glyph, and drawn in the
+    /// TEXT font it came out as an empty box.
+    icon_family: String,
     /// The name it was opened under, when it already existed. A new profile has
     /// none, and saving under a name that exists replaces it.
     editing: Option<String>,
@@ -56,6 +59,11 @@ pub struct ProfileForm {
     password: Field,
     /// A proxy's protocol: `socks5` or `http_connect`. Unused by a tunnel.
     proxy_kind: String,
+    /// What the window held when it opened — the name and the spec — so
+    /// leaving can tell whether anything typed would be lost. See `leave`.
+    clean: Option<(String, Value)>,
+    /// Leave has been asked once with unsaved changes; the second time leaves.
+    leave_armed: bool,
     error: Option<String>,
 }
 
@@ -69,7 +77,7 @@ impl ProfileForm {
         cx: &mut Context<Self>,
     ) -> Self {
         let proxy = kind == "proxy";
-        let crate::widgets::Look { theme, scale, text_font: font_family, lang, .. } = look;
+        let crate::widgets::Look { theme, scale, text_font: font_family, icon_font: icon_family, lang } = look;
         let colors = crate::form::colors_of(&theme);
         let mk = |cx: &mut Context<Self>, ph: &str, val: &str| {
             let (ph, val) = (ph.to_string(), val.to_string());
@@ -97,16 +105,17 @@ impl ProfileForm {
             let (u, p) = (get(&auth_v, "user"), get(&auth_v, "password"));
             (u, Source::unwrap(&p))
         };
-        let me = ProfileForm {
+        let mut me = ProfileForm {
             workspace,
             kind,
             theme,
             lang,
             font_family,
+            icon_family,
             scale,
             editing: existing.as_ref().map(|(n, _)| n.clone()),
             users,
-            name: mk(cx, if proxy { "name this proxy" } else { "name this tunnel" }, &name_v),
+            name: mk(cx, lang.tr(if proxy { "form.name_proxy_ph" } else { "form.name_tunnel_ph" }), &name_v),
             host: mk(cx, if proxy { "socks.example" } else { "bastion.example" }, &get(&spec, "host")),
             port: mk(
                 cx,
@@ -123,11 +132,11 @@ impl ProfileForm {
                 if k.is_empty() { "agent".into() } else { k }
             },
             key_path: mk(cx, "~/.ssh/id_ed25519", &get(&auth_v, "path")),
-            passphrase: Field::secret(mk(cx, pass_src.hint(), &pass_arg), pass_src),
+            passphrase: Field::secret(mk(cx, pass_src.hint(lang), &pass_arg), pass_src),
             password: if proxy {
-                Field::secret(mk(cx, px_pw.0.hint(), &px_pw.1), px_pw.0)
+                Field::secret(mk(cx, px_pw.0.hint(lang), &px_pw.1), px_pw.0)
             } else {
-                Field::secret(mk(cx, pw_src.hint(), &pw_arg), pw_src)
+                Field::secret(mk(cx, pw_src.hint(lang), &pw_arg), pw_src)
             },
             proxy_kind: {
                 let k = get(&spec, "kind");
@@ -136,6 +145,8 @@ impl ProfileForm {
                 if k.is_empty() { "socks5".into() } else { k }
             },
             error: None,
+            clean: None,
+            leave_armed: false,
         };
         // Enter is the dialog's default action, from any field.
         for field in me.all_inputs() {
@@ -146,6 +157,7 @@ impl ProfileForm {
             })
             .detach();
         }
+        me.clean = Some(me.snapshot(cx));
         me
     }
 
@@ -171,7 +183,7 @@ impl ProfileForm {
                 "kind": self.proxy_kind,
                 "host": self.host.read(cx).text().trim(),
                 "port": crate::workspace::parse_port(
-                    &self.port.read(cx).text(),
+                    self.port.read(cx).text(),
                     self.default_port(),
                 )
                 .unwrap_or_else(|_| self.default_port()),
@@ -185,15 +197,17 @@ impl ProfileForm {
                 },
             });
         }
+        // TRIMMED, as the proxy's are above: a pasted "bastion\n" is a host
+        // that does not resolve.
         json!({
-            "host": self.host.read(cx).text(),
+            "host": self.host.read(cx).text().trim(),
             // Checked by `port_problem` before a save gets this far; the
             // fallback here is only so `spec` stays infallible.
-            "port": crate::workspace::parse_port(&self.port.read(cx).text(), 22).unwrap_or(22),
-            "user": self.user.read(cx).text(),
+            "port": crate::workspace::parse_port(self.port.read(cx).text(), 22).unwrap_or(22),
+            "user": self.user.read(cx).text().trim(),
             "auth": tunnel_auth_json(
                 &self.auth,
-                self.key_path.read(cx).text(),
+                self.key_path.read(cx).text().trim(),
                 &self.passphrase.source.wrap(self.passphrase.input.read(cx).text()),
                 &self.password.source.wrap(self.password.input.read(cx).text()),
             ),
@@ -218,7 +232,7 @@ impl ProfileForm {
     ) -> impl IntoElement {
         let t = self.theme.clone();
         let ms = self.scale;
-        let mut row = div().flex().items_center().gap_2().py(px(2.0)).child(
+        let mut row = div().flex().items_center().gap_2().py(px(ms.row_pad())).child(
             div()
                 .w(px(ms.label_w()))
                 .flex_none()
@@ -255,7 +269,7 @@ impl ProfileForm {
                     // pressing it would do.
                     .child(
                         div()
-                            .font_family(SharedString::from(self.font_family.clone()))
+                            .font_family(SharedString::from(self.icon_family.clone()))
                             .text_size(ms.icon_beside(ms.small()))
                             .text_color(if shown { t.warning() } else { t.muted() })
                             .child(if shown { "\u{f06e}" } else { "\u{f070}" }),
@@ -278,7 +292,7 @@ impl ProfileForm {
             "password" => &mut self.password,
             _ => return,
         };
-        crate::form::ConnectionForm::swap_source(f, to, cx);
+        crate::form::ConnectionForm::swap_source(f, to, self.lang, cx);
     }
 
     /// Close this window, from INSIDE it.
@@ -288,9 +302,29 @@ impl ProfileForm {
     /// `WindowHandle::update` on the window that is already being updated —
     /// the re-entrant update gpui refuses — and the `let _ =` on the result
     /// meant Cancel and Escape silently did nothing at all.
+    ///
+    /// UNSAVED CHANGES are asked about first: Escape is pressed to leave a
+    /// box as often as to leave a window, and a whole connection typed in
+    /// went with one press. The first leave says so; the second leaves.
     fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dirty(cx) && !self.leave_armed {
+            self.leave_armed = true;
+            self.error = Some(self.tr("form.unsaved").to_string());
+            cx.notify();
+            return;
+        }
         let _ = self.workspace.update(cx, |w, cx| w.forget_profile(cx));
         window.remove_window();
+    }
+
+    /// What the window holds now, against what it opened with.
+    fn snapshot(&self, cx: &Context<Self>) -> (String, Value) {
+        (self.name.read(cx).text().trim().to_string(), self.spec(cx))
+    }
+
+    /// Whether leaving now would lose something typed.
+    fn dirty(&self, cx: &Context<Self>) -> bool {
+        self.clean.as_ref().is_some_and(|c| *c != self.snapshot(cx))
     }
 
     /// Tab and shift-tab between the fields — see `ConnectionForm::step_focus`.
@@ -312,7 +346,7 @@ impl ProfileForm {
 
     /// What is wrong with the typed port, if anything.
     fn port_problem(&self, cx: &Context<Self>) -> Option<String> {
-        crate::workspace::parse_port(&self.port.read(cx).text(), self.default_port()).err()
+        crate::workspace::parse_port(self.port.read(cx).text(), self.default_port()).err().map(|s| self.lang.say(&s))
     }
 
     fn key_problem(&self, cx: &Context<Self>) -> Option<String> {
@@ -323,15 +357,15 @@ impl ProfileForm {
         let raw = self.key_path.read(cx).text();
         let p = raw.trim();
         if p.is_empty() {
-            return Some("a key file is needed, or choose another method".into());
+            return Some(self.tr("form.key_file_needed").to_string());
         }
-        path_problem(p)
+        path_problem(p, self.lang)
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
         let name = self.name.read(cx).text().trim().to_string();
         if name.is_empty() {
-            self.error = Some("a profile needs a name".into());
+            self.error = Some(self.tr("form.profile_needs_name").to_string());
             cx.notify();
             return;
         }
@@ -341,7 +375,7 @@ impl ProfileForm {
             return;
         }
         if let Some(why) = self.key_problem(cx) {
-            self.error = Some(format!("SSH key: {why}"));
+            self.error = Some(self.lang.fill("form.ssh_key_problem", &[("why", &why)]));
             cx.notify();
             return;
         }
@@ -351,12 +385,9 @@ impl ProfileForm {
         // options, so it is refused with the list and the two ways out.
         if let Some(old) = self.editing.clone() {
             if old != name && !self.users.is_empty() {
-                self.error = Some(format!(
-                    "{} connection(s) point at \"{old}\": {}. Renaming would leave them pointing \
-                     at a profile that is not there. Save under \"{old}\" to change its values, \
-                     or save under \"{name}\" as a NEW profile and move those connections to it.",
-                    self.users.len(),
-                    self.users.join(", ")
+                self.error = Some(self.lang.fill(
+                    "profile.rename_used",
+                    &[("n", &self.users.len()), ("old", &old), ("users", &self.users.join(", ")), ("name", &name)],
                 ));
                 cx.notify();
                 return;
@@ -366,15 +397,24 @@ impl ProfileForm {
         // engine would refuse it at connect time with the connection's name in
         // the error instead of the profile's.
         if self.host.read(cx).text().trim().is_empty() {
-            self.error = Some(format!("a {} needs a host", self.kind));
+            self.error = Some(self.lang.fill("profile.needs_host", &[("kind", &self.lang.tr(crate::workspace::profile_kind_key(self.kind)))]));
             cx.notify();
             return;
         }
         let spec = self.spec(cx);
         let kind = self.kind;
-        let _ = self.workspace.update(cx, |w, cx| {
-            w.save_profile(kind, name, spec);
-            w.close_profile(cx);
+        // NOT closed here. Closing from inside this window's own update is the
+        // re-entry gpui refuses: the workspace dropped its handle, the window
+        // stayed open, and the next Edit opened a second one beside it. The
+        // workspace closes it when the engine says the profile is stored —
+        // the same rule as the connection window — and a failed save leaves
+        // the typing where it was.
+        //
+        // A RENAME of a profile nothing uses passes the old name along, so it
+        // is taken off once the new one is stored, instead of both staying.
+        let rename_from = self.editing.clone().filter(|old| *old != name);
+        let _ = self.workspace.update(cx, |w, _| {
+            w.save_profile(kind, name, spec, rename_from, true);
         });
     }
 }
@@ -421,7 +461,7 @@ impl Render for ProfileForm {
                 .flex()
                 .items_center()
                 .gap_2()
-                .py(px(2.0))
+                .py(px(ms.row_pad()))
                 .child(
                     div()
                         .w(px(ms.label_w()))
@@ -474,11 +514,7 @@ impl Render for ProfileForm {
                 .child(self.secret_row(self.tr("form.password"), "password", &self.password, cx));
             if !self.users.is_empty() {
                 body = body.child(small(
-                    format!(
-                        "{} connection(s) use this profile: {}",
-                        self.users.len(),
-                        self.users.join(", ")
-                    )
+                    self.lang.fill("profile.used_by", &[("n", &self.users.len()), ("names", &self.users.join(", "))])
                     .into(),
                     t.muted(),
                 ));
@@ -524,7 +560,7 @@ impl Render for ProfileForm {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .py(px(2.0))
+                    .py(px(ms.row_pad()))
                     .child(
                         div()
                             .w(px(ms.label_w()))
@@ -536,10 +572,11 @@ impl Render for ProfileForm {
                     .child(div().flex_1().text_size(ms.body()).child(self.key_path.clone()))
                     .child(
                         btn(&t, ms, "pick-profile-key", self.tr("ui.browse"), Btn::Secondary)
-                            .on_click(cx.listener(move |_this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 let me = cx.entity().downgrade();
                                 pick_file(
                                     target.clone(),
+                                    this.lang,
                                     move |why, cx| {
                                         let _ = me.update(cx, |f: &mut ProfileForm, cx| {
                                             f.error = Some(why);
@@ -574,11 +611,7 @@ impl Render for ProfileForm {
         // WHO depends on this, before anything is changed rather than after.
         if !self.users.is_empty() {
             body = body.child(small(
-                format!(
-                    "{} connection(s) use this profile: {}",
-                    self.users.len(),
-                    self.users.join(", ")
-                )
+                self.lang.fill("profile.used_by", &[("n", &self.users.len()), ("names", &self.users.join(", "))])
                 .into(),
                 t.muted(),
             ));
@@ -605,11 +638,14 @@ impl ProfileForm {
             .py_2()
             .bg(t.panel())
             .border_b_1()
-            .border_color(t.border())
+            .border_color(t.border_subtle())
             .text_color(t.fg())
             .child(SharedString::from(match &self.editing {
-                Some(n) => format!("Edit the {} \"{n}\"", self.kind),
-                None => format!("New {}", self.kind),
+                Some(n) => self.lang.fill(
+                    "profile.edit_heading",
+                    &[("kind", &self.lang.tr(crate::workspace::profile_kind_key(self.kind))), ("name", n)],
+                ),
+                None => self.lang.fill("profile.new_heading", &[("kind", &self.lang.tr(crate::workspace::profile_kind_key(self.kind)))]),
             }));
 
         // Cancel and Save to the RIGHT, Save last — the arrangement every
@@ -625,7 +661,7 @@ impl ProfileForm {
             .px_3()
             .py_2()
             .border_t_1()
-            .border_color(t.border())
+            .border_color(t.border_subtle())
             .child(
                 btn(&t, ms, "profile-cancel", self.tr("ui.cancel_b"), Btn::Quiet).on_click(cx.listener(
                     |this, _, window: &mut Window, cx| this.leave(window, cx),

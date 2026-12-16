@@ -43,6 +43,16 @@ pub enum Source {
 }
 
 impl Source {
+    /// The catalogue key for the chip's word; `label` is the stable id.
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Source::Literal => "src.literal",
+            Source::Env => "src.env",
+            Source::Command => "src.command",
+            Source::Keyring => "src.keyring",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Source::Literal => "Literal",
@@ -62,18 +72,20 @@ impl Source {
     /// variable, under `Command` a command line, under `Keyring` a path in the
     /// keyring, and only under `Literal` is it the credential itself. The field
     /// looked identical in all four, so nothing said which was expected.
-    pub fn field_label(self) -> &'static str {
-        match self {
-            Source::Literal => "Value",
-            Source::Env => "Variable",
-            Source::Command => "Command",
-            Source::Keyring => "Keyring path",
-        }
+    pub fn field_label(self, lang: Lang) -> &'static str {
+        lang.tr(match self {
+            Source::Literal => "src.f.value",
+            Source::Env => "src.f.variable",
+            Source::Command => "src.f.command",
+            Source::Keyring => "src.f.keyring",
+        })
     }
 
-    pub fn hint(self) -> &'static str {
+    /// The placeholder for this source. The literal's is a WORD; the others
+    /// are EXAMPLES — a variable's name, a command, a wallet path.
+    pub fn hint(self, lang: Lang) -> &'static str {
         match self {
-            Source::Literal => "the value itself",
+            Source::Literal => lang.tr("form.src_literal_ph"),
             Source::Env => "PGPASSWORD",
             Source::Command => "aws rds generate-db-auth-token …",
             Source::Keyring => "prod/db",
@@ -298,8 +310,22 @@ pub struct ConnectionForm {
     drivers: Vec<DriverMeta>,
 
     name: Entity<TextInput>,
+    /// The fields DRAWN in the last frame, in the order they were drawn.
+    ///
+    /// Tab walks these, not `all_inputs`: that list holds every field this
+    /// window owns, and most of them are on another tab or behind a choice
+    /// not made — so tab went into fields nobody could see and typed into
+    /// them. What was drawn is what is visible, and in the order it is seen.
+    drawn: std::cell::RefCell<Vec<gpui::EntityId>>,
     /// Driver parameters, by key.
     params: HashMap<String, Field>,
+    /// The keys of `params` in the order the DRIVER declares them, which is
+    /// the order they are drawn in and the order tab walks them. A HashMap's
+    /// order is different on every run.
+    param_order: Vec<String>,
+    /// What was typed for each driver this window has shown, so switching to
+    /// another driver and back brings the typing back rather than defaults.
+    param_stash: HashMap<String, Value>,
     auth_kind: String,
     /// Shared on purpose: every kind that has a user calls it `user` and means
     /// the same thing by it. Shared where the ENGINE shares it, nowhere else.
@@ -333,6 +359,10 @@ pub struct ConnectionForm {
     /// connection do. It belongs on the connection, not on a preference, so it
     /// travels with the connection wherever it is opened from.
     policy: String,
+    /// "" | "dev" | "test" | "stage" | "prod" — which environment this is.
+    /// Shown next to the connection's name everywhere (PROD in red); the
+    /// engine stores it and does not act on it.
+    env: String,
     tunnel_on: bool,
     /// A SAVED tunnel, by name, instead of one spelled out here.
     ///
@@ -399,6 +429,11 @@ pub struct ConnectionForm {
 
     /// The last answer from each `conn.test` stage.
     tests: HashMap<&'static str, Result<String, String>>,
+    /// What the window held when it opened — the name and the spec — so
+    /// leaving can tell whether anything typed would be lost. See `leave`.
+    clean: Option<(String, Value)>,
+    /// Leave has been asked once with unsaved changes; the second time leaves.
+    leave_armed: bool,
     error: Option<String>,
     /// What just happened that is not a failure — the wallet taking a secret,
     /// so far. Separate from `error` because a success printed in the error
@@ -418,7 +453,31 @@ pub fn merge_spec(existing: &Value, edited: Value) -> Value {
         _ => serde_json::Map::new(),
     };
     let Value::Object(edits) = edited else { return Value::Object(out) };
+    // The driver the spec was stored for. A key under `params` that this
+    // window does not show — one from lvim-db, from a newer engine, typed by
+    // hand — belongs to that driver, and survives a save that keeps it.
+    let same_driver = match (out.get("driver"), edits.get("driver")) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
     for (key, value) in edits {
+        if key == "params" {
+            let mut params = match (same_driver, out.get("params")) {
+                (true, Some(Value::Object(m))) => m.clone(),
+                _ => serde_json::Map::new(),
+            };
+            if let Value::Object(edited) = value {
+                for (k, v) in edited {
+                    if v.is_null() {
+                        params.remove(&k);
+                    } else {
+                        params.insert(k, v);
+                    }
+                }
+            }
+            out.insert("params".into(), Value::Object(params));
+            continue;
+        }
         if key == "tls" {
             let mut tls = match out.get("tls") {
                 Some(Value::Object(m)) => m.clone(),
@@ -446,6 +505,7 @@ pub fn merge_spec(existing: &Value, edited: Value) -> Value {
 }
 
 impl ConnectionForm {
+    #[allow(clippy::too_many_arguments)] // one per thing the window is opened with; a struct of them would be built in one place and read in one place
     pub fn new(
         workspace: WeakEntity<Workspace>,
         look: crate::widgets::Look,
@@ -520,13 +580,26 @@ impl ConnectionForm {
             secrets_from_a_source,
             unlocking: None,
             pass_input,
-            existing_spec: spec.clone(),
+            // With the DRIVER it was stored for, which the stored spec does
+            // not carry (`save` takes it off): `merge_spec` keeps the keys of
+            // `params` this window does not show only while the driver is the
+            // same, and `switch_driver` brings the stored ones back.
+            existing_spec: {
+                let mut sp = spec.clone();
+                if let (Some(m), Some((_, d, _))) = (sp.as_object_mut(), existing.as_ref()) {
+                    m.entry("driver").or_insert_with(|| json!(d));
+                }
+                sp
+            },
             tab: FormTab::Main,
             editing: existing.as_ref().map(|(n, _, _)| n.clone()),
             driver: driver.clone(),
             drivers,
-            name: mk(cx, "A name you will recognise", &name_v),
+            name: mk(cx, lang.tr("form.name_ph"), &name_v),
+            drawn: Default::default(),
             params: HashMap::new(),
+            param_order: Vec::new(),
+            param_stash: HashMap::new(),
             auth_kind: auth
                 .get("kind")
                 .and_then(Value::as_str)
@@ -534,7 +607,7 @@ impl ConnectionForm {
                 .to_string(),
             auth_user: mk(cx, "user", &get(&auth, "user")),
             auth_password: Field {
-                input: mk(cx, pw_src.hint(), &pw_arg),
+                input: mk(cx, pw_src.hint(lang), &pw_arg),
                 source: pw_src,
                 stash: Stash::default(),
                 secret: true,
@@ -542,7 +615,7 @@ impl ConnectionForm {
             auth_cert: mk(cx, "/etc/ssl/certs/client.pem", &get(&auth, "cert")),
             auth_key: mk(cx, "/etc/ssl/private/client.key", &get(&auth, "key")),
             auth_key_password: Field {
-                input: mk(cx, kp_src.hint(), &kp_arg),
+                input: mk(cx, kp_src.hint(lang), &kp_arg),
                 source: kp_src,
                 stash: Stash::default(),
                 secret: true,
@@ -552,7 +625,7 @@ impl ConnectionForm {
                 if p.is_empty() { "aws".to_string() } else { p }
             },
             auth_token: Field {
-                input: mk(cx, tok_src.hint(), &tok_arg),
+                input: mk(cx, tok_src.hint(lang), &tok_arg),
                 source: tok_src,
                 stash: Stash::default(),
                 secret: true,
@@ -564,9 +637,9 @@ impl ConnectionForm {
                 .and_then(Value::as_str)
                 .unwrap_or("prefer")
                 .to_string(),
-            tls_ca: mk(cx, "path to a CA bundle", &get(&tls_v, "ca")),
-            tls_cert: mk(cx, "path to a client certificate", &get(&tls_v, "client_cert")),
-            tls_key: mk(cx, "path to the certificate's key", &get(&tls_v, "client_key")),
+            tls_ca: mk(cx, lang.tr("form.tls_ca_ph"), &get(&tls_v, "ca")),
+            tls_cert: mk(cx, lang.tr("form.tls_cert_ph"), &get(&tls_v, "client_cert")),
+            tls_key: mk(cx, lang.tr("form.tls_key_ph"), &get(&tls_v, "client_key")),
             // A connection saved before policies existed has none recorded, and
             // comes back as "asks first" — the setting that fails toward asking.
             policy: spec
@@ -574,6 +647,7 @@ impl ConnectionForm {
                 .and_then(Value::as_str)
                 .unwrap_or("confirm")
                 .to_string(),
+            env: spec.get("env").and_then(Value::as_str).unwrap_or("").to_string(),
             tunnel_on: !tunnel.is_null() || spec.get("tunnel_profile").is_some(),
             tunnel_profile: spec
                 .get("tunnel_profile")
@@ -590,7 +664,7 @@ impl ConnectionForm {
                 .map(str::to_string),
             tunnel_profile_specs,
             aws_profiles,
-            profile_name: mk(cx, "name this tunnel", ""),
+            profile_name: mk(cx, lang.tr("form.name_tunnel_ph"), ""),
             tunnel_host: mk(cx, "bastion.example", &get(&tunnel, "host")),
             tunnel_port: mk(
                 cx,
@@ -610,19 +684,21 @@ impl ConnectionForm {
                 .to_string(),
             tunnel_key_path: mk(cx, "~/.ssh/id_ed25519", &key_path),
             tunnel_passphrase: Field {
-                input: mk(cx, pass_src.hint(), &pass_arg),
+                input: mk(cx, pass_src.hint(lang), &pass_arg),
                 source: pass_src,
                 stash: Stash::default(),
                 secret: true,
             },
             tunnel_password: Field {
-                input: mk(cx, tpw_src.hint(), &tpw_arg),
+                input: mk(cx, tpw_src.hint(lang), &tpw_arg),
                 source: tpw_src,
                 stash: Stash::default(),
                 secret: true,
             },
             tests: HashMap::new(),
             error: None,
+            clean: None,
+            leave_armed: false,
             note: None,
             theme,
             scale,
@@ -649,7 +725,13 @@ impl ConnectionForm {
         // wrong one of two visible buttons.
         let name_field = form.profile_name.clone();
         let pass_field = form.pass_input.clone();
+        // The driver's own fields subscribe themselves in `rebuild_params`,
+        // because they are made again on every change of driver.
+        let param_fields: Vec<Entity<TextInput>> = form.params.values().map(|f| f.input.clone()).collect();
         for field in form.all_inputs() {
+            if param_fields.contains(&field) {
+                continue;
+            }
             let is_profile_name = field == name_field;
             // Enter in the PASSPHRASE box opens the wallet. It is the only
             // thing that box is for, and saving the connection from it would
@@ -657,6 +739,13 @@ impl ConnectionForm {
             // profile-name box already follows.
             let is_pass = field == pass_field;
             cx.subscribe(&field, move |this, _f, ev: &InputEvent, cx| {
+                // A CHANGE takes the test results away: a green "network ok"
+                // under a host somebody has since retyped was about a
+                // different host. The passphrase and the profile name are not
+                // part of what was tested.
+                if matches!(ev, InputEvent::Changed) && !is_pass && !is_profile_name {
+                    this.forget_tests(cx);
+                }
                 if matches!(ev, InputEvent::Submit) {
                     if is_pass {
                         this.unlock_then_store(cx);
@@ -669,6 +758,7 @@ impl ConnectionForm {
             })
             .detach();
         }
+        form.clean = Some(form.snapshot(cx));
         form
     }
 
@@ -679,8 +769,10 @@ impl ConnectionForm {
     fn rebuild_params(&mut self, stored: &Value, cx: &mut Context<Self>) {
         let colors = colors_of(&self.theme);
         self.params.clear();
+        self.param_order.clear();
         let Some(meta) = self.drivers.iter().find(|d| d.kind == self.driver).cloned() else { return };
         for p in &meta.params {
+            self.param_order.push(p.key.clone());
             let existing = stored.get(&p.key).and_then(Value::as_str).unwrap_or("");
             let (src, arg) = if p.secret {
                 Source::unwrap(existing)
@@ -700,10 +792,64 @@ impl ConnectionForm {
                 }
                 i
             });
+            // Enter saves, from these as from every other field. They were
+            // made after the window subscribed its fields, so a driver's own
+            // boxes were the ones where Enter did nothing.
+            cx.subscribe(&input, |this, _f, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Changed) {
+                    this.forget_tests(cx);
+                }
+                if matches!(ev, InputEvent::Submit) {
+                    this.save(cx);
+                }
+            })
+            .detach();
             self.params.insert(
                 p.key.clone(),
                 Field { input, source: src, stash: Stash::default(), secret: p.secret },
             );
+        }
+    }
+
+    /// What is typed in the driver's fields now, as the spec stores it.
+    fn params_typed(&self, cx: &Context<Self>) -> Value {
+        let mut out = serde_json::Map::new();
+        for (k, f) in &self.params {
+            let raw = f.input.read(cx).text();
+            let v = if f.secret { f.source.wrap(raw) } else { raw.trim().to_string() };
+            out.insert(k.clone(), json!(v));
+        }
+        Value::Object(out)
+    }
+
+    /// Change driver, keeping what was typed for the one being left.
+    ///
+    /// Coming back to a driver brings back what was typed for it; coming back
+    /// to the one being EDITED brings back what is stored, not its defaults.
+    fn switch_driver(&mut self, kind: String, cx: &mut Context<Self>) {
+        let typed = self.params_typed(cx);
+        self.param_stash.insert(self.driver.clone(), typed);
+        self.driver = kind;
+        let stored_driver = self.existing_spec.get("driver").and_then(Value::as_str);
+        let back = match self.param_stash.get(&self.driver) {
+            Some(v) => v.clone(),
+            None if stored_driver == Some(self.driver.as_str()) => {
+                self.existing_spec.get("params").cloned().unwrap_or(json!({}))
+            }
+            None => json!({}),
+        };
+        self.rebuild_params(&back, cx);
+        // What the new driver cannot do is not left switched on. A tunnel
+        // stayed ticked under a driver with no tunnel, out of sight, and was
+        // saved; an auth kind the new driver does not list was saved the same
+        // way, and refused only at connect time.
+        if let Some(m) = self.meta().cloned() {
+            if !m.caps.tunnel {
+                self.tunnel_on = false;
+            }
+            if !m.auth.is_empty() && !m.auth.contains(&self.auth_kind) {
+                self.auth_kind = m.auth[0].clone();
+            }
         }
     }
 
@@ -714,12 +860,14 @@ impl ConnectionForm {
     /// The `ConnSpec` the engine takes — the same shape `conn.test` and
     /// `conn.connect` both read.
     fn spec(&self, cx: &Context<Self>) -> Value {
+        // An emptied box goes out as `null`, which `merge_spec` reads as
+        // "take this key off" — and every key this window does NOT show is
+        // left as it was stored. See `merge_spec`.
         let mut params = serde_json::Map::new();
-        for (k, f) in &self.params {
-            let raw = f.input.read(cx).text();
-            let v = if f.secret { f.source.wrap(raw) } else { raw.trim().to_string() };
-            if !v.is_empty() {
-                params.insert(k.clone(), json!(v));
+        if let Value::Object(typed) = self.params_typed(cx) {
+            for (k, v) in typed {
+                let empty = v.as_str().is_none_or(str::is_empty);
+                params.insert(k, if empty { Value::Null } else { v });
             }
         }
         let auth = self.auth_spec(cx);
@@ -754,7 +902,9 @@ impl ConnectionForm {
             },
             "tunnel": tunnel,
             "tunnel_profile": tunnel_profile,
-            "policy": self.policy
+            "policy": self.policy,
+            // None takes the key off, rather than storing a word that means nothing.
+            "env": if self.env.is_empty() { Value::Null } else { json!(self.env) },
         });
         // The PROXY, and only ever as a profile.
         //
@@ -788,6 +938,14 @@ impl ConnectionForm {
     }
 
     /// Record a stage's answer. Called by the workspace when the engine replies.
+    /// The test results, gone: see where the fields are subscribed.
+    fn forget_tests(&mut self, cx: &mut Context<Self>) {
+        if !self.tests.is_empty() {
+            self.tests.clear();
+            cx.notify();
+        }
+    }
+
     pub fn test_answer(&mut self, stage: &'static str, result: Result<String, String>, cx: &mut Context<Self>) {
         self.tests.insert(stage, result);
         cx.notify();
@@ -816,7 +974,7 @@ impl ConnectionForm {
             self.tls_cert.clone(),
             self.tls_key.clone(),
         ];
-        out.extend(self.params.values().map(|f| f.input.clone()));
+        out.extend(self.param_order.iter().filter_map(|k| self.params.get(k)).map(|f| f.input.clone()));
         out
     }
 
@@ -877,14 +1035,14 @@ impl ConnectionForm {
         if self.auth_kind != "client_cert" {
             return None;
         }
-        for (what, field) in [("certificate", &self.auth_cert), ("key", &self.auth_key)] {
+        for (what, field) in [("form.what_cert", &self.auth_cert), ("form.what_key", &self.auth_key)] {
             let raw = field.read(cx).text();
             let path = raw.trim();
             if path.is_empty() {
-                return Some(format!("a {what} file is needed for a client certificate"));
+                return Some(self.lang.fill("form.cert_file_needed", &[("what", &self.lang.tr(what))]));
             }
-            if let Some(why) = path_problem(path) {
-                return Some(format!("{what}: {why}"));
+            if let Some(why) = path_problem(path, self.lang) {
+                return Some(format!("{}: {why}", self.lang.tr(what)));
             }
         }
         None
@@ -898,7 +1056,7 @@ impl ConnectionForm {
     fn tunnel_spec(&self, cx: &Context<Self>) -> Value {
         let tauth = tunnel_auth_json(
             &self.tunnel_auth,
-            self.tunnel_key_path.read(cx).text(),
+            self.tunnel_key_path.read(cx).text().trim(),
             &self
                 .tunnel_passphrase
                 .source
@@ -909,12 +1067,14 @@ impl ConnectionForm {
                 .wrap(self.tunnel_password.input.read(cx).text()),
         );
         json!({
-            "host": self.tunnel_host.read(cx).text(),
+            // TRIMMED: "bastion\n" pasted from a terminal is a host that
+            // does not resolve, and the error said nothing about a newline.
+            "host": self.tunnel_host.read(cx).text().trim(),
             // See `tunnel_port_problem`: a save is refused before this runs,
             // so the fallback is only so `spec` stays infallible.
-            "port": crate::workspace::parse_port(&self.tunnel_port.read(cx).text(), 22)
+            "port": crate::workspace::parse_port(self.tunnel_port.read(cx).text(), 22)
                 .unwrap_or(22),
-            "user": self.tunnel_user.read(cx).text(),
+            "user": self.tunnel_user.read(cx).text().trim(),
             "auth": tauth
         })
     }
@@ -925,23 +1085,23 @@ impl ConnectionForm {
         if !self.tunnel_on {
             return None;
         }
-        crate::workspace::parse_port(&self.tunnel_port.read(cx).text(), 22)
+        crate::workspace::parse_port(self.tunnel_port.read(cx).text(), 22)
             .err()
-            .map(|e| format!("SSH tunnel: {e}"))
+            .map(|e| self.lang.fill("form.tunnel_port_bad", &[("e", &self.lang.say(&e))]))
     }
 
     /// Store the tunnel fields as a named profile, for every other connection.
     fn save_tunnel_profile(&mut self, cx: &mut Context<Self>) {
         let name = self.profile_name.read(cx).text().trim().to_string();
         if name.is_empty() {
-            self.error = Some("a profile needs a name".into());
+            self.error = Some(self.tr("form.profile_needs_name").to_string());
             cx.notify();
             return;
         }
         if let Some(why) =
-            crate::workspace::parse_port(&self.tunnel_port.read(cx).text(), 22).err()
+            crate::workspace::parse_port(self.tunnel_port.read(cx).text(), 22).err()
         {
-            self.error = Some(why);
+            self.error = Some(self.lang.say(&why));
             cx.notify();
             return;
         }
@@ -949,13 +1109,13 @@ impl ConnectionForm {
         // passphrase in its key path is a profile that breaks every connection
         // that adopts it.
         if let Some(why) = self.key_path_problem(cx) {
-            self.error = Some(format!("SSH key: {why}"));
+            self.error = Some(self.lang.fill("form.ssh_key_problem", &[("why", &why)]));
             cx.notify();
             return;
         }
         let spec = self.tunnel_spec(cx);
         let _ = self.workspace.update(cx, |w, _| {
-            w.save_profile("tunnel", name.clone(), spec);
+            w.save_profile("tunnel", name.clone(), spec, None, false);
         });
         // It becomes selectable here without waiting for the panel to catch up.
         if !self.tunnel_profiles.contains(&name) {
@@ -969,7 +1129,7 @@ impl ConnectionForm {
     fn save(&mut self, cx: &mut Context<Self>) {
         let name = self.name.read(cx).text().trim().to_string();
         if name.is_empty() {
-            self.error = Some("a connection needs a name".into());
+            self.error = Some(self.tr("form.conn_needs_name").to_string());
             cx.notify();
             return;
         }
@@ -980,27 +1140,41 @@ impl ConnectionForm {
         // reads too. The message names the field and the way out rather than
         // just saying no.
         if self.secrets_from_a_source {
-            let literal: Vec<&str> = [
-                ("password", &self.auth_password),
-                ("key passphrase", &self.auth_key_password),
-                ("token", &self.auth_token),
-                ("tunnel passphrase", &self.tunnel_passphrase),
-                ("tunnel password", &self.tunnel_password),
+            // Only the secrets this spec will actually CARRY. A password box
+            // under `auth = none`, or a tunnel's passphrase with the tunnel off,
+            // is not drawn and is not saved, and refusing over it — then sending
+            // somebody to a tab where the field is not — was a refusal nobody
+            // could act on. The driver's own secret parameters were the
+            // opposite case: saved, and never checked.
+            let tunnel_spelled = self.tunnel_on && self.tunnel_profile.is_none();
+            let mut main: Vec<String> = [
+                (self.lang.tr("secret.password"), &self.auth_password, self.auth_kind == "password"),
+                (self.lang.tr("secret.key_passphrase"), &self.auth_key_password, self.auth_kind == "client_cert"),
+                (self.lang.tr("secret.token"), &self.auth_token, self.auth_kind == "provider"),
             ]
             .iter()
-            .filter(|(_, f)| {
-                f.source == Source::Literal && !f.input.read(cx).text().trim().is_empty()
-            })
-            .map(|(n, _)| *n)
+            .filter(|(_, f, used)| *used && literal(f, cx))
+            .map(|(n, _, _)| n.to_string())
             .collect();
-            if !literal.is_empty() {
-                self.error = Some(format!(
-                    "{} would be stored as typed, and this window is set not to do that. \
-                     Press the key beside the field to put it in the wallet, or point it at \
-                     the environment or a command.",
-                    literal.join(", ")
-                ));
-                self.tab = FormTab::Main;
+            main.extend(
+                self.param_order
+                    .iter()
+                    .filter(|k| self.params.get(*k).is_some_and(|f| f.secret && literal(f, cx)))
+                    .cloned(),
+            );
+            let access: Vec<String> = [
+                (self.lang.tr("secret.tunnel_passphrase"), &self.tunnel_passphrase, tunnel_spelled && self.tunnel_auth == "key"),
+                (self.lang.tr("secret.tunnel_password"), &self.tunnel_password, tunnel_spelled && self.tunnel_auth == "password"),
+            ]
+            .iter()
+            .filter(|(_, f, used)| *used && literal(f, cx))
+            .map(|(n, _, _)| n.to_string())
+            .collect();
+            if !main.is_empty() || !access.is_empty() {
+                let all: Vec<String> = main.iter().chain(access.iter()).cloned().collect();
+                self.error = Some(self.lang.tr("form.literal_secret").replace("{fields}", &all.join(", ")));
+                // To the tab where the first of them IS.
+                self.tab = if main.is_empty() { FormTab::Access } else { FormTab::Main };
                 cx.notify();
                 return;
             }
@@ -1015,7 +1189,7 @@ impl ConnectionForm {
             return;
         }
         if let Some(why) = self.key_path_problem(cx) {
-            self.error = Some(format!("SSH key: {why}"));
+            self.error = Some(self.lang.fill("form.ssh_key_problem", &[("why", &why)]));
             self.tab = FormTab::Access;
             cx.notify();
             return;
@@ -1033,10 +1207,20 @@ impl ConnectionForm {
             m.remove("driver");
         }
         let (driver, old) = (self.driver.clone(), self.editing.clone());
-        let _ = self.workspace.update(cx, |w, cx| {
-            w.form_save(name, driver, spec, old, cx);
-        });
+        // The workspace can refuse at once (a name that is taken); that answer
+        // comes back as the update's value, because updating THIS window from
+        // inside the workspace's update would be a re-entry gpui refuses.
+        if let Ok(Some(why)) = self.workspace.update(cx, |w, cx| w.form_save(name, driver, spec, old, cx)) {
+            self.error = Some(why);
+            self.tab = FormTab::Main;
+            cx.notify();
+        }
     }
+}
+
+/// A secret field holding the secret itself, as typed.
+fn literal(f: &Field, cx: &Context<ConnectionForm>) -> bool {
+    f.source == Source::Literal && !f.input.read(cx).text().trim().is_empty()
 }
 
 /// The typed-in values an auth kind is built from.
@@ -1114,7 +1298,7 @@ pub fn auth_json(p: AuthParts<'_>) -> Value {
 /// A separate call from `pick_file` because the platform prompt is a different
 /// one — "choose an existing file" and "name a new file" are different
 /// questions and the portal asks them differently.
-pub fn pick_new_path<F>(input: Entity<TextInput>, on_fail: F, cx: &mut gpui::App)
+pub fn pick_new_path<F>(input: Entity<TextInput>, lang: Lang, on_fail: F, cx: &mut gpui::App)
 where
     F: FnOnce(String, &mut gpui::AsyncApp) + 'static,
 {
@@ -1126,11 +1310,9 @@ where
                 let _ = input.update(cx, |i, cx| i.set_text(text, cx));
             }
             Ok(Ok(None)) => {}
-            Ok(Err(e)) => on_fail(format!("the file chooser could not open: {e}"), cx),
+            Ok(Err(e)) => on_fail(lang.fill("form.chooser_failed", &[("e", &e)]), cx),
             Err(_) => on_fail(
-                "the file chooser did not answer — this desktop may have no \
-                 xdg-desktop-portal running"
-                    .to_string(),
+                lang.tr("form.chooser_silent").to_string(),
                 cx,
             ),
         }
@@ -1138,7 +1320,7 @@ where
     .detach();
 }
 
-pub fn pick_file<F>(input: Entity<TextInput>, on_fail: F, cx: &mut gpui::App)
+pub fn pick_file<F>(input: Entity<TextInput>, lang: Lang, on_fail: F, cx: &mut gpui::App)
 where
     F: FnOnce(String, &mut gpui::AsyncApp) + 'static,
 {
@@ -1146,7 +1328,7 @@ where
         files: true,
         directories: false,
         multiple: false,
-        prompt: Some("Choose".into()),
+        prompt: None,
     });
     cx.spawn(async move |cx: &mut gpui::AsyncApp| {
         match rx.await {
@@ -1159,11 +1341,9 @@ where
             }
             // Cancelled: nothing to say and nothing to change.
             Ok(Ok(None)) => {}
-            Ok(Err(e)) => on_fail(format!("the file chooser could not open: {e}"), cx),
+            Ok(Err(e)) => on_fail(lang.fill("form.chooser_failed", &[("e", &e)]), cx),
             Err(_) => on_fail(
-                "the file chooser did not answer — this desktop may have no \
-                 xdg-desktop-portal running"
-                    .to_string(),
+                lang.tr("form.chooser_silent").to_string(),
                 cx,
             ),
         }
@@ -1204,22 +1384,31 @@ const PROVIDERS: [&str; 3] = ["aws", "oauth", "oidc"];
 /// key. The check exists because of a value typed into the wrong box: a
 /// passphrase has punctuation and spaces and no separator, and looks nothing
 /// like a path — so the form can say so before anything is dialled.
-pub fn path_problem(path: &str) -> Option<String> {
+pub fn path_problem(path: &str, lang: crate::i18n::Lang) -> Option<String> {
     if !path.starts_with('/') && !path.starts_with('~') && !path.starts_with('.') {
-        return Some("that is not a path — it starts with / or ~".into());
+        return Some(lang.tr("path.not_a_path").into());
     }
-    if path.chars().any(char::is_whitespace) {
-        return Some("a path has no spaces in it".into());
+    // A SPACE is allowed — `~/My Keys/id_ed25519` is a path like any other,
+    // and was refused. Only an edge of white space is a paste gone wrong.
+    if path.trim() != path {
+        return Some(lang.tr("path.edge_space").into());
     }
-    let expanded = match path.strip_prefix('~') {
-        Some(rest) => match std::env::var("HOME") {
-            Ok(home) => format!("{home}{rest}"),
+    // `~/x` is under HOME; `~bob/x` is under bob's home, which this does not
+    // know — it was expanded as `$HOME` + `bob/x`, a different file.
+    let expanded = if path == "~" {
+        std::env::var("HOME").unwrap_or_else(|_| path.to_string())
+    } else if let Some(rest) = path.strip_prefix("~/") {
+        match std::env::var("HOME") {
+            Ok(home) => format!("{home}/{rest}"),
             Err(_) => path.to_string(),
-        },
-        None => path.to_string(),
+        }
+    } else if path.starts_with('~') {
+        return Some(lang.tr("path.other_home").into());
+    } else {
+        path.to_string()
     };
     if !std::path::Path::new(&expanded).is_file() {
-        return Some(format!("there is no file at {path}"));
+        return Some(lang.fill("path.no_file", &[("path", &path)]));
     }
     None
 }
@@ -1231,7 +1420,7 @@ pub fn colors_of(t: &Theme) -> InputColors {
         cursor: t.accent(),
         selection: t.selection_bg(),
         background: t.base(),
-        border: t.border(),
+        border: t.border_subtle(),
     }
 }
 
@@ -1241,7 +1430,10 @@ impl ConnectionForm {
     /// The ORDER is `all_inputs()`, which is also the order a theme change
     /// walks — one list, so tab cannot visit a field the palette forgets.
     fn step_focus(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let fields = self.all_inputs();
+        let drawn = self.drawn.borrow().clone();
+        let all = self.all_inputs();
+        let fields: Vec<Entity<TextInput>> =
+            drawn.iter().filter_map(|id| all.iter().find(|e| e.entity_id() == *id).cloned()).collect();
         let now = fields
             .iter()
             .position(|i| i.read(cx).focus_handle.is_focused(window));
@@ -1249,6 +1441,12 @@ impl ConnectionForm {
             window.focus(&fields[next].read(cx).focus_handle);
             cx.notify();
         }
+    }
+
+    /// A field, recorded as drawn. See `drawn`.
+    fn shown(&self, input: &Entity<TextInput>) -> Entity<TextInput> {
+        self.drawn.borrow_mut().push(input.entity_id());
+        input.clone()
     }
 
     /// One phrase of the interface, in the chosen language.
@@ -1290,12 +1488,12 @@ impl ConnectionForm {
         // Environment variable` in a column `label_w` wide was cut to
         // `Password · Env…` on the English labels and lost the whole second
         // half on the Bulgarian ones, which is the half that says what to type.
-        let aside = (secret && source != Source::Literal).then(|| source.field_label());
+        let aside = (secret && source != Source::Literal).then(|| source.field_label(self.lang));
         let mut row = div()
             .flex()
             .items_center()
             .gap_2()
-            .py(px(2.0))
+            .py(px(ms.row_pad()))
             .child(
                 div()
                     .id(SharedString::from(format!("lbl-{key}")))
@@ -1339,7 +1537,7 @@ impl ConnectionForm {
                 let on = source == s;
                 let k = key.clone();
                 picker = picker.child(
-                    chip(&t, ms, format!("src-{k}-{}", s.label()), s.label(), on)
+                    chip(t, ms, format!("src-{k}-{}", s.label()), self.lang.tr(s.label_key()), on)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_source(&k, s, cx);
                             cx.notify();
@@ -1390,7 +1588,7 @@ impl ConnectionForm {
                     ))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if can {
-                            this.to_keyring(&field, cx);
+                            this.send_to_keyring(&field, cx);
                         }
                     })),
             );
@@ -1404,7 +1602,7 @@ impl ConnectionForm {
         let hide = secret && source == Source::Literal;
         let shown = input.read(cx).revealed();
         input.update(cx, |i, cx| i.set_mask(hide, cx));
-        row = row.child(div().flex_1().text_size(ms.body()).child(input.clone()));
+        row = row.child(div().flex_1().text_size(ms.body()).child(self.shown(input)));
         if hide {
             let input = input.clone();
             row = row.child(
@@ -1442,7 +1640,7 @@ impl ConnectionForm {
     /// then save it as the password. The hint changes too, because an empty box
     /// that wants `PGPASSWORD` and an empty box that wants a password look the
     /// same.
-    pub(crate) fn swap_source(f: &mut Field, to: Source, cx: &mut gpui::App) {
+    pub(crate) fn swap_source(f: &mut Field, to: Source, lang: Lang, cx: &mut gpui::App) {
         if f.source == to {
             return;
         }
@@ -1452,7 +1650,7 @@ impl ConnectionForm {
         f.source = to;
         f.input.update(cx, |i, cx| {
             i.set_text(next, cx);
-            i.set_placeholder(to.hint(), cx);
+            i.set_placeholder(to.hint(lang), cx);
             // Only a literal is the secret itself.
             i.set_mask(f.secret && to == Source::Literal, cx);
         });
@@ -1476,7 +1674,7 @@ impl ConnectionForm {
             .px_2()
             .mb_1()
             .border_1()
-            .border_color(t.border());
+            .border_color(t.border_subtle());
 
         let mut when = div().flex().items_center().gap_1().child(
             div().w(px(ms.label_w())).child(self.small(self.tr("hook.when"), t.muted())),
@@ -1731,9 +1929,29 @@ impl ConnectionForm {
     /// that is already being updated, which gpui refuses — and the `let _ =`
     /// on the result meant Cancel and Escape did nothing and said nothing.
     /// The same fault the profile window had.
+    ///
+    /// UNSAVED CHANGES are asked about first: Escape is pressed to leave a
+    /// box as often as to leave a window, and a whole connection typed in
+    /// went with one press. The first leave says so; the second leaves.
     fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dirty(cx) && !self.leave_armed {
+            self.leave_armed = true;
+            self.error = Some(self.tr("form.unsaved").to_string());
+            cx.notify();
+            return;
+        }
         let _ = self.workspace.update(cx, |w, cx| w.forget_form(cx));
         window.remove_window();
+    }
+
+    /// What the window holds now, against what it opened with.
+    fn snapshot(&self, cx: &Context<Self>) -> (String, Value) {
+        (self.name.read(cx).text().trim().to_string(), self.spec(cx))
+    }
+
+    /// Whether leaving now would lose something typed.
+    fn dirty(&self, cx: &Context<Self>) -> bool {
+        self.clean.as_ref().is_some_and(|c| *c != self.snapshot(cx))
     }
 
     /// Hand the typed secret to the engine, to be put in the wallet.
@@ -1742,7 +1960,7 @@ impl ConnectionForm {
     /// secret landed — see `stored_in_keyring`. Switching first would mean a
     /// form pointing at a wallet entry that does not exist, with the password
     /// that was typed already gone.
-    fn to_keyring(&mut self, key: &str, cx: &mut Context<Self>) {
+    fn send_to_keyring(&mut self, key: &str, cx: &mut Context<Self>) {
         let conn = self.name.read(cx).text().trim().to_string();
         let Some(f) = self.field(key) else { return };
         let value = f.input.read(cx).text().to_string();
@@ -1752,7 +1970,7 @@ impl ConnectionForm {
         let name = vault_name(&conn, key);
         let (k, me) = (key.to_string(), cx.entity().downgrade());
         self.error = None;
-        self.note = Some(format!("storing {name}\u{2026}"));
+        self.note = Some(self.lang.fill("form.storing", &[("name", &name)]));
         let _ = self.workspace.update(cx, |w, _| w.vault_put(k, name, value, me));
         cx.notify();
     }
@@ -1762,13 +1980,14 @@ impl ConnectionForm {
         if self.field(key).is_none() {
             return;
         }
+        let lang = self.lang;
         let f = self.field_mut(key).expect("just checked");
-        Self::swap_source(f, Source::Keyring, cx);
+        Self::swap_source(f, Source::Keyring, lang, cx);
         if let Some(f) = self.field_mut(key) {
             f.input.update(cx, |i, cx| i.set_text(name.to_string(), cx));
         }
         self.error = None;
-        self.note = Some(format!("{name} is in the keyring"));
+        self.note = Some(self.lang.fill("form.in_keyring", &[("name", &name)]));
         cx.notify();
     }
 
@@ -1813,7 +2032,7 @@ impl ConnectionForm {
     /// window rather than by the person — they already said what they wanted.
     ///
     /// AFTER this update, not inside it. The workspace is what calls this, from
-    /// inside its own update, and `to_keyring` asks the workspace to store the
+    /// inside its own update, and `send_to_keyring` asks the workspace to store the
     /// secret — which gpui refuses with "cannot update Workspace while it is
     /// already being updated", and refuses by PANICKING, so the window died on
     /// the one keystroke that was supposed to make it work. Deferred, the press
@@ -1824,7 +2043,7 @@ impl ConnectionForm {
         if let Some(k) = field {
             let me = cx.entity().downgrade();
             cx.defer(move |cx| {
-                let _ = me.update(cx, |f, cx| f.to_keyring(&k, cx));
+                let _ = me.update(cx, |f, cx| f.send_to_keyring(&k, cx));
             });
         }
         cx.notify();
@@ -1873,7 +2092,7 @@ impl ConnectionForm {
                 None => return,
             },
         };
-        Self::swap_source(f, s, cx);
+        Self::swap_source(f, s, self.lang, cx);
     }
 
     /// Why this key path cannot be right, said before anything is saved.
@@ -1889,9 +2108,9 @@ impl ConnectionForm {
         let raw = self.tunnel_key_path.read(cx).text();
         let path = raw.trim();
         if path.is_empty() {
-            return Some("a key file is needed, or choose another method".into());
+            return Some(self.tr("form.key_file_needed").to_string());
         }
-        path_problem(path)
+        path_problem(path, self.lang)
     }
 
     /// A path field: the box, and a button that opens the system chooser.
@@ -1914,15 +2133,16 @@ impl ConnectionForm {
             .flex()
             .items_center()
             .gap_2()
-            .py(px(2.0))
+            .py(px(ms.row_pad()))
             .child(div().w(px(ms.label_w())).flex_none().child(self.small(label, t.muted())))
-            .child(div().flex_1().text_size(ms.body()).child(input.clone()))
+            .child(div().flex_1().text_size(ms.body()).child(self.shown(input)))
             .child(
                 btn(t, ms, id, self.tr("form.browse"), Btn::Secondary)
-                    .on_click(cx.listener(move |_this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         let me = cx.entity().downgrade();
                         pick_file(
                             target.clone(),
+                            this.lang,
                             move |why, cx| {
                                 // The reason lands in the window, beside the
                                 // button. A control that fails in silence is one
@@ -1953,20 +2173,21 @@ impl ConnectionForm {
             .flex()
             .items_center()
             .gap_2()
-            .py(px(2.0))
+            .py(px(ms.row_pad()))
             .child(
                 div()
                     .w(px(ms.label_w()))
                     .flex_none()
                     .child(self.small(label.to_string(), t.muted())),
             )
-            .child(div().flex_1().text_size(ms.body()).child(input.clone()))
+            .child(div().flex_1().text_size(ms.body()).child(self.shown(input)))
             .child(
                 btn(t, ms, format!("pick-{key}"), self.tr("form.browse"), Btn::Secondary)
-                    .on_click(cx.listener(move |_this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
                         let me = cx.entity().downgrade();
                         pick_file(
                             target.clone(),
+                            this.lang,
                             move |why, cx| {
                                 let _ = me.update(cx, |f: &mut ConnectionForm, cx| {
                                     f.error = Some(why);
@@ -2019,16 +2240,16 @@ impl ConnectionForm {
     /// it could.
     fn blocking(&self, cx: &Context<Self>) -> Option<String> {
         if self.name.read(cx).text().trim().is_empty() {
-            return Some("needs a name — the field at the top of this window".into());
+            return Some(self.tr("form.needs_name_top").to_string());
         }
         let meta = self.meta()?;
         for p in meta.params.iter().filter(|p| p.required) {
             let empty = self
                 .params
                 .get(&p.key)
-                .map_or(true, |f| f.input.read(cx).text().trim().is_empty());
+                .is_none_or(|f| f.input.read(cx).text().trim().is_empty());
             if empty {
-                return Some(format!("needs {} — the Main tab", p.label));
+                return Some(self.lang.fill("form.needs_param", &[("what", &p.label)]));
             }
         }
         None
@@ -2047,7 +2268,7 @@ impl ConnectionForm {
                 .px_2()
                 .text_size(ms.small())
                 .border_1()
-                .border_color(if blocked.is_some() { t.border() } else { t.accent() })
+                .border_color(if blocked.is_some() { t.border_subtle() } else { t.accent() })
                 .text_color(if blocked.is_some() { t.muted() } else { t.fg() })
                 .when(blocked.is_none(), |d| {
                     d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
@@ -2055,7 +2276,7 @@ impl ConnectionForm {
                         cx.notify();
                     }))
                 })
-                .child(SharedString::from(format!("Test {stage}"))),
+                .child(SharedString::from(self.lang.fill("form.test_stage", &[("stage", &stage)]))),
         );
         if let Some(why) = blocked {
             return row.child(self.small(why, t.muted()));
@@ -2090,6 +2311,7 @@ impl ConnectionForm {
 
 impl Render for ConnectionForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drawn.borrow_mut().clear();
         let t = self.theme.clone();
         let ms = self.scale;
         let display = self
@@ -2106,14 +2328,14 @@ impl Render for ConnectionForm {
             .py_2()
             .bg(t.panel())
             .border_b_1()
-            .border_color(t.border())
+            .border_color(t.border_subtle())
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .child(div().text_color(t.fg()).child(SharedString::from(format!(
-                        "{} {display} connection",
-                        if self.editing.is_some() { "Edit" } else { "New" }
+                    .child(div().text_color(t.fg()).child(SharedString::from(self.lang.fill(
+                        if self.editing.is_some() { "form.edit_title" } else { "form.new_title" },
+                        &[("driver", &display)],
                     ))))
                     .child(self.small(self.tr("form.required"), t.muted())),
             );
@@ -2134,7 +2356,7 @@ impl Render for ConnectionForm {
                         .w(px(ms.field_w()))
                         .min_w(px(ms.base() * 10.0))
                         .flex_shrink()
-                        .child(self.name.clone()),
+                        .child(self.shown(&self.name)),
                 ),
         );
 
@@ -2146,7 +2368,7 @@ impl Render for ConnectionForm {
             .py_1()
             .bg(t.panel())
             .border_b_1()
-            .border_color(t.border());
+            .border_color(t.border_subtle());
         for ft in [FormTab::Main, FormTab::Access, FormTab::Hooks, FormTab::Settings] {
             let on = self.tab == ft;
             tabs = tabs.child(
@@ -2177,7 +2399,7 @@ impl Render for ConnectionForm {
                     .px_1()
                     .bg(t.accent())
                     .text_size(ms.tiny())
-                    .text_color(t.inverted())
+                    .text_color(t.on(t.accent()))
                     .child(self.tr("form.ssh")),
             );
         }
@@ -2224,9 +2446,9 @@ impl Render for ConnectionForm {
                         chip(&t, ms, format!("drv-{kind}"), disp, on)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.driver != kind {
-                                    this.driver = kind.clone();
-                                    // The new driver's fields, with its defaults.
-                                    this.rebuild_params(&json!({}), cx);
+                                    // The new driver's fields — with what was
+                                    // typed for it before, if anything was.
+                                    this.switch_driver(kind.clone(), cx);
                                     this.tests.clear();
                                 }
                                 cx.notify();
@@ -2278,9 +2500,9 @@ impl Render for ConnectionForm {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .py(px(2.0))
+                                .py(px(ms.row_pad()))
                                 .child(div().w(px(ms.label_w())))
-                                .child(div().flex_1().text_size(ms.body()).child(input.clone())),
+                                .child(div().flex_1().text_size(ms.body()).child(self.shown(&input))),
                         );
                         if self.aws_profiles.is_empty() {
                             body = body.child(self.small(self.tr("form.no_aws"), t.muted()));
@@ -2321,12 +2543,12 @@ impl Render for ConnectionForm {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .py(px(2.0))
+                        .py(px(ms.row_pad()))
                         .child(div().w(px(ms.label_w())).child(this.small(label, t.muted())))
-                        .child(div().flex_1().text_size(ms.body()).child(input.clone()))
+                        .child(div().flex_1().text_size(ms.body()).child(self.shown(input)))
                 };
                 if matches!(self.auth_kind.as_str(), "password" | "client_cert" | "provider") {
-                    body = body.child(plain(self, "User", &self.auth_user));
+                    body = body.child(plain(self, self.lang.tr("form.user"), &self.auth_user));
                 }
                 match self.auth_kind.as_str() {
                     "password" => {
@@ -2343,7 +2565,7 @@ impl Render for ConnectionForm {
                         let (i, src) =
                             (self.auth_key_password.input.clone(), self.auth_key_password.source);
                         body = body.child(self.row(
-                            "Key password",
+                            self.lang.tr("form.key_password"),
                             &i,
                             src,
                             true,
@@ -2379,7 +2601,7 @@ impl Render for ConnectionForm {
                         body = body.child(self.small(self.tr("form.token_note"), t.muted()));
                     }
                     "kerberos" => {
-                        body = body.child(plain(self, "Principal", &self.auth_principal));
+                        body = body.child(plain(self, self.lang.tr("form.principal"), &self.auth_principal));
                     }
                     _ => {}
                 }
@@ -2394,11 +2616,11 @@ impl Render for ConnectionForm {
                 // nothing else: a row of five SSL modes and a "Test tls" button
                 // on a driver that declares `tls: false` is the client promising
                 // something the engine will refuse.
-                let has_tls = self.meta().map_or(false, |m| m.caps.tls);
-                let has_tunnel = self.meta().map_or(false, |m| m.caps.tunnel);
+                let has_tls = self.meta().is_some_and(|m| m.caps.tls);
+                let has_tunnel = self.meta().is_some_and(|m| m.caps.tunnel);
                 if !has_tls {
                     body = body.child(self.small(
-                        format!("{display} does not offer TLS, so there is nothing to configure here."),
+                        self.lang.fill("form.no_tls", &[("driver", &display)]),
                         t.muted(),
                     ));
                 }
@@ -2495,7 +2717,7 @@ impl Render for ConnectionForm {
 
                 if !has_tunnel {
                     body = body.child(self.small(
-                        format!("{display} cannot be reached through an SSH tunnel."),
+                        self.lang.fill("form.no_tunnel", &[("driver", &display)]),
                         t.muted(),
                     ));
                 }
@@ -2529,10 +2751,9 @@ impl Render for ConnectionForm {
                 // somebody cannot discover is a feature they do not have.
                 if !self.tunnel_on && !self.tunnel_profiles.is_empty() {
                     body = body.child(self.small(
-                        format!(
-                            "{} saved tunnel(s) to choose from: {} \u{2014} tick SSH tunnel above.",
-                            self.tunnel_profiles.len(),
-                            self.tunnel_profiles.join(", ")
+                        self.lang.fill(
+                            "form.saved_tunnels",
+                            &[("n", &self.tunnel_profiles.len()), ("names", &self.tunnel_profiles.join(", "))],
                         ),
                         t.accent(),
                     ));
@@ -2598,7 +2819,7 @@ impl Render for ConnectionForm {
                                 format!("{who}{}:{port} · {kind}", g("host"))
                             }
                         })
-                        .unwrap_or_else(|| "(its values are not loaded yet)".to_string());
+                        .unwrap_or_else(|| self.tr("form.values_not_loaded").to_string());
                     body = body.child(
                         div()
                             .flex()
@@ -2644,9 +2865,9 @@ impl Render for ConnectionForm {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .py(px(2.0))
+                                .py(px(ms.row_pad()))
                                 .child(div().w(px(ms.label_w())).child(self.small(label, t.muted())))
-                                .child(div().flex_1().child(input)),
+                                .child(div().flex_1().child(self.shown(&input))),
                         );
                     }
                     let mut m = div().flex().items_center().gap_2().py_1().child(
@@ -2674,7 +2895,7 @@ impl Render for ConnectionForm {
                         let (i, src) =
                             (self.tunnel_passphrase.input.clone(), self.tunnel_passphrase.source);
                         body = body.child(self.row(
-                            "Passphrase",
+                            self.lang.tr("form.passphrase"),
                             &i,
                             src,
                             true,
@@ -2708,7 +2929,7 @@ impl Render for ConnectionForm {
                                 div()
                                     .w(px(ms.field_w()))
                                     .text_size(ms.body())
-                                    .child(self.profile_name.clone()),
+                                    .child(self.shown(&self.profile_name)),
                             )
                             .child(
                                 btn(&t, ms, "tun-save-profile", self.tr("form.save"), Btn::Secondary).on_click(
@@ -2743,16 +2964,39 @@ impl Render for ConnectionForm {
                 // than this spec" into "the spec lost half its hooks".
                 if !self.hooks_kept.is_empty() {
                     body = body.child(self.small(
-                        format!(
-                            "{} hook(s) in this spec use something this window does not know; \
-                             they are left exactly as they are.",
-                            self.hooks_kept.len()
-                        ),
+                        self.lang.fill("form.hooks_kept", &[("n", &self.hooks_kept.len())]),
                         t.warning(),
                     ));
                 }
             }
             FormTab::Settings => {
+                body = body.child(
+                    div()
+                        .pt_1()
+                        .text_size(ms.tiny())
+                        .text_color(t.header_fg())
+                        .child(self.tr("form.env_heading")),
+                );
+                body = body.child(self.small(self.tr("form.env_note"), t.muted()));
+                let mut envs = div().flex().gap_1().pb_2();
+                for key in ["", "dev", "test", "stage", "prod"] {
+                    let on = self.env == key;
+                    let label = if key.is_empty() { self.tr("form.env_none").to_string() } else { key.to_uppercase() };
+                    envs = envs.child(
+                        crate::widgets::chip(&t, ms, SharedString::from(format!("env-{key}")), label, on)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.env = key.to_string();
+                                // Production defaults to asking: an "unrestricted"
+                                // connection tagged prod moves to "asks first".
+                                // Choosing open again afterwards is still allowed.
+                                if key == "prod" && this.policy == "open" {
+                                    this.policy = "confirm".into();
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                body = body.child(envs);
                 body = body.child(
                     div()
                         .pt_1()
@@ -2775,8 +3019,8 @@ impl Render for ConnectionForm {
                             .px_2()
                             .py_1()
                             .cursor_pointer()
-                            .when(on, |d| d.bg(t.selected_mark()).border_l_2().border_color(t.accent()))
-                            .when(!on, |d| d.border_l_2().border_color(t.panel()))
+                            .when(on, |d| d.bg(t.selected_mark()))
+                            .map(|d| crate::widgets::edge(d, &t, on))
                             .hover(|d| d.bg(t.hover_mark()))
                             .child(
                                 div()
@@ -2817,7 +3061,7 @@ impl Render for ConnectionForm {
                                 div()
                                     .w(px(ms.base() * 14.0))
                                     .text_size(ms.body())
-                                    .child(self.pass_input.clone()),
+                                    .child(self.shown(&self.pass_input)),
                             )
                             .child(
                                 btn(&t, ms, "form-unlock", self.tr("ui.unlock"), Btn::Primary)
@@ -2853,7 +3097,7 @@ impl Render for ConnectionForm {
             .py_2()
             .bg(t.panel())
             .border_t_1()
-            .border_color(t.border())
+            .border_color(t.border_subtle())
             .child(
                 btn(&t, ms, "test-all", self.tr("form.test_conn"), Btn::Secondary).on_click(cx.listener(
                     |this, _, _, cx| {
@@ -2953,6 +3197,27 @@ mod tests {
         assert_eq!(out["tls"]["client_cert"], json!("/etc/ssl/c.pem"));
         assert_eq!(out["proxy_profile"], json!("office"));
         assert_eq!(out["hooks"]["before_connect"], json!("notify"));
+    }
+
+    /// A parameter this window does not show survives a save, an emptied one
+    /// is taken off, and another driver's are not carried into a new driver.
+    #[test]
+    fn params_merge_by_key_and_only_within_one_driver() {
+        let existing = json!({
+            "driver": "postgres",
+            "params": { "host": "a", "port": "5432", "application_name": "lvim" }
+        });
+        let out = merge_spec(
+            &existing,
+            json!({ "driver": "postgres", "params": { "host": "b", "port": Value::Null } }),
+        );
+        assert_eq!(out["params"], json!({ "host": "b", "application_name": "lvim" }));
+
+        let switched = merge_spec(
+            &existing,
+            json!({ "driver": "mysql", "params": { "host": "c", "db": Value::Null } }),
+        );
+        assert_eq!(switched["params"], json!({ "host": "c" }), "postgres keys do not follow into mysql");
     }
 
     /// A hook this window cannot read is KEPT, not dropped.

@@ -75,7 +75,7 @@ impl Render for Tip {
             // corners are square everywhere else.
             .bg(t.raised())
             .border_1()
-            .border_color(t.border())
+            .border_color(t.border_subtle())
             .text_size(ms.small())
             .text_color(t.fg())
             // The text takes the width and gives way, so the key beside it is
@@ -104,8 +104,11 @@ impl Render for Tip {
         // card near an edge.
         //
         // In the type scale, so it is the same gap at every size.
+        // NOT `occlude`. It made the card — and the transparent margin round
+        // it — a wall for the pointer: a click on the button under a tip, or
+        // beside it, landed on the tip and did nothing. A tip is something to
+        // read, never something in the way; the pointer goes through it.
         div()
-            .occlude()
             .min_w(px(0.0))
             .mt(px(ms.base() * 1.2))
             .ml(px(ms.base() * 0.6))

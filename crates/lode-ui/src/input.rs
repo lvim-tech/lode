@@ -232,7 +232,7 @@ impl TextInput {
     }
 
     /// A byte offset in the drawn line → the same place in `content`.
-    fn from_display(&self, off: usize) -> usize {
+    fn display_to_content(&self, off: usize) -> usize {
         if !self.masking() {
             return off;
         }
@@ -348,7 +348,8 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        // A masked field does not give its secret to the clipboard.
+        if !self.selected_range.is_empty() && !self.masking() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -356,7 +357,7 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.selected_range.is_empty() && !self.masking() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -390,7 +391,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        self.from_display(
+        self.display_to_content(
             line.closest_index_for_x(position.x - bounds.left() + px(self.scroll_x)),
         )
     }
@@ -578,7 +579,7 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
-        let utf8_index = self.from_display(last_layout.index_for_x(point.x - line_point.x)?);
+        let utf8_index = self.display_to_content(last_layout.index_for_x(point.x - line_point.x)?);
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -762,20 +763,26 @@ impl Element for TextElement {
     ) {
         let focus_handle = self.input.read(cx).focus_handle.clone();
         window.handle_input(&focus_handle, ElementInputHandler::new(bounds, self.input.clone()), cx);
-        if let Some(selection) = prepaint.selection.take() {
-            window.paint_quad(selection)
-        }
         let line = prepaint.line.take().unwrap();
-        let origin = point(bounds.left() - px(prepaint.scroll_x), bounds.top());
-        let _ = line.paint(origin, window.line_height(), window, cx);
-
-        // The cursor only where the focus is, or several fields would appear to
-        // be taking input at once.
-        if focus_handle.is_focused(window) {
-            if let Some(cursor) = prepaint.cursor.take() {
-                window.paint_quad(cursor);
+        // CLIPPED TO THE FIELD. Scrolled sideways, the line is painted from a
+        // point left of the field, and nothing else cuts it off: a long value
+        // in a form ran back out over its own label and the rows beside it.
+        let (selection, cursor) = (prepaint.selection.take(), prepaint.cursor.take());
+        let focused = focus_handle.is_focused(window);
+        window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+            if let Some(selection) = selection {
+                window.paint_quad(selection)
             }
-        }
+            let origin = point(bounds.left() - px(prepaint.scroll_x), bounds.top());
+            let _ = line.paint(origin, window.line_height(), window, cx);
+            // The cursor only where the focus is, or several fields would
+            // appear to be taking input at once.
+            if focused {
+                if let Some(cursor) = cursor {
+                    window.paint_quad(cursor);
+                }
+            }
+        });
 
         let scroll_x = prepaint.scroll_x;
         self.input.update(cx, |input, _| {

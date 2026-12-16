@@ -221,7 +221,7 @@ impl Metrics {
         // than 1.45 at every size, so this is a floor that currently never
         // binds — it is here so that changing either number cannot silently
         // make a grid row shorter than its own text.
-        (self.base * 1.7).round().max(f32::from(self.line_h()))
+        (self.base * 2.0).round().max(f32::from(self.line_h()))
     }
 
     /// A grid column, before anybody drags it. Widths a person has set are
@@ -250,7 +250,7 @@ impl Metrics {
     /// scale the moment either grows — which is how descenders came to be
     /// clipped and how the pencil came to have nowhere to breathe.
     pub fn panel_row_h(self) -> f32 {
-        let text = f32::from(self.body()) * 1.6;
+        let text = f32::from(self.body()) * 1.9;
         (text.max(self.action_box() + 4.0)).round()
     }
 
@@ -362,7 +362,39 @@ impl Metrics {
     /// same derivation `panel_row_h` uses — a tab with an action it cannot fit
     /// is a close button drawn over its own border.
     pub fn tab_h(self) -> f32 {
-        (f32::from(self.line_h()).max(self.action_box() + 4.0)).round()
+        // A tab is a CONTROL, not a line of text: a strip as tall as its own
+        // text read as a ruler across the top of the window. A control's
+        // height and a step of air above and below it — 36 at the default
+        // size — and never less than the close action needs.
+        (self.control_h() + 8.0).max(f32::from(self.line_h()).max(self.action_box() + 4.0)).round()
+    }
+
+    /// The air above and below one row of a list — the tree, the panels, the
+    /// settings. ONE number: the rows were 2px apart top and bottom, which at
+    /// the default size put one line's descenders against the next line's
+    /// capitals. A step of the 4px scale.
+    pub fn row_pad(self) -> f32 {
+        4.0
+    }
+
+    /// How far down an icon beside text is drawn, for text of size `text`.
+    ///
+    /// Measured, not guessed: the icon font centres every glyph on its CELL
+    /// (ascent 1200, descent 313 of 1024 — a centre 0.43 em above the
+    /// baseline), while the middle of the text beside it is between the
+    /// x-height and the caps, about 0.31 em up. So an icon centred on the line
+    /// box sits about an eighth of the text size HIGH, which is the cross on
+    /// a tab floating above its title. Drawn that much lower; the layout box
+    /// does not move.
+    pub fn icon_nudge(self, text: Pixels) -> f32 {
+        (f32::from(text) * 0.12 * 2.0).round() / 2.0
+    }
+
+    /// The space between an inline icon and the text after it. The icons were
+    /// drawn hard against their words, so a row read as one smudge rather
+    /// than as a mark and a name.
+    pub fn icon_gap(self) -> f32 {
+        4.0
     }
 
     /// The height of one control: a button, a chip, a field.
@@ -371,12 +403,28 @@ impl Metrics {
     /// as three unrelated things. Big enough for the text plus a little air,
     /// derived so it follows the scale.
     pub fn control_h(self) -> f32 {
-        (self.base * 2.1).round()
+        // On the 4px grid every other gap is on, so a button beside a field
+        // beside a chip lines up with the spacing around them: 28 at the
+        // default text size, 24 at a small one.
+        ((self.base * 2.1) / 4.0).round().max(5.0) * 4.0
+    }
+
+    /// The space either side of a button's label: three steps of the 4px
+    /// scale, the same on every button. Two (8px) made a short label like
+    /// "ok" into a square.
+    pub fn btn_pad(self) -> f32 {
+        12.0
     }
 
     /// The horizontal scrollbar's thickness. A grip, not a panel.
     pub fn hbar_h(self) -> f32 {
         (self.base * 0.6).round()
+    }
+
+    /// How far a grabbable bar keeps from the window's own edge, where the
+    /// compositor takes the pointer for resizing. A multiple of four.
+    pub fn edge_gap(self) -> f32 {
+        8.0
     }
 
     /// The row-number column in the grid.

@@ -61,7 +61,7 @@ fn keys() -> Vec<String> {
 ///
 /// `i18n.rs` itself is not here: that is where a key is defined, and a mention
 /// there is not a use.
-const VIEWS: [&str; 8] = [
+const VIEWS: [&str; 9] = [
     "app.rs",
     "form.rs",
     "settings.rs",
@@ -72,6 +72,8 @@ const VIEWS: [&str; 8] = [
     // Same reason as `workspace.rs`: it draws nothing and names the keys in the
     // pure function that decides what a menu offers.
     "menu.rs",
+    // The statement editor's find bar asks for its own words.
+    "editor_el.rs",
 ];
 
 /// A key defined and never asked for.
@@ -113,6 +115,18 @@ fn every_key_asked_for_exists() {
             let mut rest = line;
             // `tr("…")` in any of its spellings: `self.tr`, `self.lang.tr`,
             // `w.lang.tr`.
+            // And `Said::new("…")`: a sentence the logic decides and the
+            // window says later is asked for just the same.
+            let mut said = line;
+            while let Some(at) = said.find("Said::new(\"") {
+                let after = &said[at + 11..];
+                let Some(end) = after.find('"') else { break };
+                let key = &after[..end];
+                if !defined.iter().any(|d| d == key) {
+                    missing.push(format!("{file}:{}  {key}", n + 1));
+                }
+                said = &after[end..];
+            }
             while let Some(at) = rest.find(".tr(\"") {
                 let after = &rest[at + 5..];
                 let Some(end) = after.find('"') else { break };

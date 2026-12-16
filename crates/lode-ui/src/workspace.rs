@@ -84,9 +84,9 @@ pub struct ChartShape {
 
 impl ChartShape {
     /// Work out what can be drawn, or say why nothing can.
-    pub fn of(columns: &[Column], rows: &[Vec<Value>]) -> Result<ChartShape, String> {
+    pub fn of(columns: &[Column], rows: &[Vec<Value>]) -> Result<ChartShape, crate::i18n::Said> {
         if rows.is_empty() {
-            return Err("nothing has been loaded to draw".into());
+            return Err(crate::i18n::Said::new("chart.nothing_loaded"));
         }
         let numeric: Vec<usize> = (0..columns.len())
             .filter(|&i| {
@@ -107,13 +107,14 @@ impl ChartShape {
                 // NULL is a number. One stray string means the column is not a
                 // measurement, and drawing it as one would invent a zero.
                 let seen: Vec<&Value> = rows.iter().filter_map(|r| r.get(i)).collect();
+                let num = |v: &Value| numeric_of(v, "").is_some();
                 !seen.is_empty()
-                    && seen.iter().any(|v| v.is_number())
-                    && seen.iter().all(|v| v.is_number() || v.is_null())
+                    && seen.iter().any(|v| num(v))
+                    && seen.iter().all(|v| num(v) || v.is_null())
             })
             .collect();
         if numeric.is_empty() {
-            return Err("no column in this result holds numbers, so there is nothing to measure".into());
+            return Err(crate::i18n::Said::new("chart.no_numbers"));
         }
         // The label is the first column that is NOT one of the measurements;
         // failing that, the row number, which is what `label_of` falls back to.
@@ -146,11 +147,11 @@ pub fn bar_label_of(rows: &[Vec<Value>], from: usize, shape: &ChartShape, row: u
 /// The range starts at zero unless the data goes below it. A bar chart whose
 /// axis starts somewhere else exaggerates every difference on it, which is the
 /// oldest way to mislead with a chart and is not worth the extra pixels.
-pub fn value_range(rows: &[Vec<Value>], col: usize) -> (f64, f64) {
+pub fn value_range(rows: &[Vec<Value>], col: usize, kind: &str) -> (f64, f64) {
     let mut lo = 0.0f64;
     let mut hi = 0.0f64;
     for r in rows {
-        if let Some(n) = r.get(col).and_then(|v| v.as_f64()) {
+        if let Some(n) = r.get(col).and_then(|v| numeric_of(v, kind)) {
             lo = lo.min(n);
             hi = hi.max(n);
         }
@@ -268,6 +269,15 @@ pub struct Tab {
     pub fields: HashMap<String, String>,
 
     pub call_id: Option<u64>,
+    /// The task of the run this tab is WAITING for, set when the run is asked
+    /// for and before the engine has answered with a call id.
+    ///
+    /// The answer to `query.execute` is matched against it. Without it, a tab
+    /// closed before the answer arrived had the call filed against a tab that
+    /// no longer existed — running for ever, repainting the window at 25 Hz —
+    /// and a tab run twice in quick succession mapped both calls to itself, so
+    /// the older, slower result could land on top of the newer one.
+    pub run_task: Option<u64>,
     pub state: RunState,
     pub columns: Vec<Column>,
     pub rows: Vec<Vec<Value>>,
@@ -361,6 +371,21 @@ pub struct Tab {
     pub script: Option<Script>,
     /// When this tab is a SCHEMA DIAGRAM, what it holds.
     pub diagram: Option<Diagram>,
+    /// When this tab shows the WINDOW'S OWN INFORMATION — the activity (history,
+    /// audit, tasks) or the instance — rather than anything of a connection.
+    ///
+    /// These were panels in the narrow column beside the tree, where a
+    /// statement, a time, a row count and a verdict had to share a line two
+    /// hundred pixels wide. A tab has the width; and a tab is already
+    /// something that can be chosen, closed and reached by Ctrl-Tab.
+    pub tool: Option<Tool>,
+}
+
+/// What a `Tab::tool` tab shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Activity,
+    Instance,
 }
 
 /// The schema as a picture: boxes for the tables, lines for the references.
@@ -452,79 +477,6 @@ impl Toast {
     }
 }
 
-/// One audit record, as the LINES it is drawn on.
-///
-/// Pulled out of the drawing for the same reason the settings groups were: a
-/// box that holds two lines of text and is one line tall cannot be told from a
-/// correct one without looking, and looking is the thing that is not available
-/// here. The renderer builds from this list and takes its HEIGHT from the
-/// length of it, so a record with two parts gets a box for two.
-///
-/// The history panel draws two plain lines and reads correctly; the audit panel
-/// drew the same two lines with the first one wrapped in a flex row, and left
-/// the height to be inferred. This removes the inference.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuditPart {
-    /// The fixed-width outcome column, on the first line only.
-    pub outcome: Option<String>,
-    pub text: String,
-    /// Whether this part WRAPS instead of being cut. A refusal shortened to fit
-    /// is a refusal that has stopped explaining itself.
-    pub wraps: bool,
-}
-
-/// The parts of one audit record, in the order they are drawn.
-///
-/// `open` adds the reason, the full statement and the shape — the record being
-/// looked at is the one that may need more than a line.
-pub fn audit_parts(a: &lode_proto::AuditRow, open: bool) -> Vec<AuditPart> {
-    let mut parts = Vec::new();
-    parts.push(AuditPart {
-        outcome: Some(a.outcome.clone()),
-        text: if a.statement.is_empty() {
-            format!("({} \u{2014} not kept)", a.path)
-        } else {
-            a.statement.replace('\n', " ")
-        },
-        wraps: false,
-    });
-    parts.push(AuditPart {
-        outcome: None,
-        text: format!(
-            "{} \u{b7} {}{}{}{}",
-            a.conn.clone().unwrap_or_else(|| "\u{2014}".into()),
-            a.path,
-            a.policy.as_deref().map(|p| format!(" \u{b7} {p}")).unwrap_or_default(),
-            a.affected.map(|n| format!(" \u{b7} {n} row(s)")).unwrap_or_default(),
-            if a.confirmed { " \u{b7} confirmed" } else { "" },
-        ),
-        wraps: false,
-    });
-    if open {
-        if let Some(reason) = a.reason.clone() {
-            parts.push(AuditPart { outcome: None, text: reason, wraps: true });
-        }
-        if !a.statement.is_empty() {
-            parts.push(AuditPart { outcome: None, text: a.statement.clone(), wraps: true });
-        }
-        if let Some(fp) = a.fingerprint.clone() {
-            parts.push(AuditPart { outcome: None, text: format!("shape {fp}"), wraps: false });
-        }
-    }
-    parts
-}
-
-/// How tall a record's box has to be for the parts it holds.
-///
-/// Only the parts that do NOT wrap can be counted — a wrapped one is as tall as
-/// the text makes it, and the box must be free to grow rather than be told a
-/// number that is too small. So this is the FLOOR, applied to the closed rows
-/// that make up the list, and an open row sizes itself to its content.
-pub fn audit_row_h(parts: &[AuditPart], line_h: f32, pad: f32) -> f32 {
-    let fixed = parts.iter().filter(|p| !p.wraps).count().max(1) as f32;
-    fixed * line_h + pad * 2.0
-}
-
 /// The horizontal scrollbar's arithmetic, as one function.
 ///
 /// The thumb was coming out nearly full while columns were cut off the right —
@@ -548,7 +500,9 @@ pub struct Hbar {
 /// `None` when there is nothing to scroll — and then there must be no bar
 /// either, because a bar that cannot move is a control that lies.
 pub fn hbar(total: f32, shown: f32, offset_x: f32) -> Option<Hbar> {
-    if !(total > 0.0) || !(shown > 0.0) {
+    // NaN is "nothing to scroll" too, which `<= 0.0` alone would miss.
+    let positive = |x: f32| !x.is_nan() && x > 0.0;
+    if !positive(total) || !positive(shown) {
         return None;
     }
     let max = total - shown;
@@ -693,10 +647,20 @@ pub struct Builder {
     pub columns: Vec<String>,
     pub conds: Vec<Cond>,
     pub order: Option<(String, bool)>,
+    /// The last condition id handed out. See `Cond::id`.
+    pub next_id: u64,
 }
 
 #[derive(Clone)]
 pub struct Cond {
+    /// Which condition this is, for as long as it exists.
+    ///
+    /// The value box of a condition was keyed by its POSITION (`b:{i}`), so
+    /// removing the first of three moved every value up a box while the
+    /// columns and operators stayed: `age > 30 AND name = 'x'` became
+    /// `name > 30` and a box nobody could see. An id is never reused, so a
+    /// box always belongs to the condition it was made for.
+    pub id: u64,
     pub col: String,
     /// An index into the driver's `builder_ops`.
     pub op: usize,
@@ -704,10 +668,23 @@ pub struct Cond {
 }
 
 impl Builder {
-    /// Whether anything has been chosen. An untouched builder must produce
-    /// exactly the browse statement, not a differently spelled equivalent.
-    pub fn is_empty(&self) -> bool {
-        self.columns.is_empty() && self.conds.is_empty() && self.order.is_none()
+    /// A new condition on `col`, and the id its value box is keyed by.
+    pub fn add(&mut self, col: String) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.conds.push(Cond { id, col, op: 0, value: String::new() });
+        id
+    }
+
+    /// Take one condition away, by id. The others keep theirs.
+    pub fn remove(&mut self, id: u64) -> bool {
+        let before = self.conds.len();
+        self.conds.retain(|c| c.id != id);
+        self.conds.len() != before
+    }
+
+    pub fn cond_mut(&mut self, id: u64) -> Option<&mut Cond> {
+        self.conds.iter_mut().find(|c| c.id == id)
     }
 
     /// The projection and the clauses, for the driver's template.
@@ -755,10 +732,9 @@ pub struct PendingWrite {
     pub key: Vec<(String, Value)>,
     pub set: Vec<(String, Value)>,
     pub delete: bool,
-    /// Adding a row rather than changing one. Then `key` is empty and `row`
-    /// names no row in the result, because there is not one yet.
+    /// Adding a row rather than changing one. Then `key` is empty, because
+    /// there is no row in the result to address yet.
     pub insert: bool,
-    pub row: usize,
 }
 
 /// The key that addresses one loaded row, or why there is none.
@@ -766,24 +742,22 @@ pub struct PendingWrite {
 /// `Err` carries the sentence shown to the person. It is deliberately not an
 /// Option: "this is not editable" with no reason is how a user concludes the
 /// program is broken.
-pub fn row_key(tab: &Tab, row: usize) -> Result<Vec<(String, Value)>, String> {
+pub fn row_key(tab: &Tab, row: usize) -> Result<Vec<(String, Value)>, crate::i18n::Said> {
+    use crate::i18n::Said;
     if tab.object.is_none() {
-        return Err("this tab is a statement, not a table — there is no single object to write back to"
-            .into());
+        return Err(Said::new("key.not_a_table"));
     }
     if tab.meta_columns.is_empty() {
-        return Err("the engine has not described this object's columns yet".into());
+        return Err(Said::new("key.undescribed"));
     }
     let key: Vec<&TableColumn> = tab.meta_columns.iter().filter(|c| c.primary).collect();
     if key.is_empty() {
-        return Err(format!(
-            "{} has no primary key, so a row in it cannot be addressed exactly — \
-             matching on the other columns would be a guess",
-            tab.object.as_ref().map(|(n, _)| n.as_str()).unwrap_or("this object")
-        ));
+        // `object` is Some here: a tab with none was refused above.
+        let name = tab.object.as_ref().map(|(n, _)| n.as_str()).unwrap_or_default();
+        return Err(Said::new("key.no_primary").with("object", name));
     }
     let Some(values) = tab.rows.get(row) else {
-        return Err("that row is not loaded".into());
+        return Err(Said::new("key.row_not_loaded"));
     };
     let mut out = Vec::new();
     for k in key {
@@ -791,10 +765,7 @@ pub fn row_key(tab: &Tab, row: usize) -> Result<Vec<(String, Value)>, String> {
         // read and cannot be written back, and saying so is better than
         // addressing the row by whatever did come back.
         let Some(i) = tab.columns.iter().position(|c| c.name == k.name) else {
-            return Err(format!(
-                "{} is part of the key but is not in this result, so the row cannot be addressed",
-                k.name
-            ));
+            return Err(Said::new("key.not_in_result").with("col", &k.name));
         };
         out.push((k.name.clone(), values.get(i).cloned().unwrap_or(Value::Null)));
     }
@@ -809,7 +780,90 @@ pub fn column_editable(tab: &Tab, col: usize) -> bool {
     tab.meta_columns
         .iter()
         .find(|m| m.name == c.name)
-        .map_or(false, |m| !m.primary)
+        .is_some_and(|m| !m.primary)
+}
+
+/// A number as the engine can send it, exact where it was exact.
+///
+/// Integers stay integers so two of them above 2^53 still compare by what they
+/// are; everything else is a double.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Num {
+    Int(i128),
+    Float(f64),
+}
+
+impl Num {
+    pub fn f64(self) -> f64 {
+        match self {
+            Num::Int(i) => i as f64,
+            Num::Float(f) => f,
+        }
+    }
+}
+
+/// Whether the engine's `kind` for a column says it holds numbers.
+pub fn kind_is_numeric(kind: &str) -> bool {
+    matches!(kind, "integer" | "float")
+}
+
+/// The NUMBER in a cell, wherever the engine put it.
+///
+/// A JSON number is the easy case and the only one this client used to read,
+/// which is why a Postgres result drew no chart and sorted "10" before "9":
+/// the simple protocol hands every value over as TEXT, and the column's kind
+/// (`integer`, `float`) is the only thing that says the text is a number. An
+/// integer past 2^53 arrives as `{"__int": "<digits>"}` so it is not rounded
+/// on the way, and a document store's decimals as `{"__ext": "$numberDecimal",
+/// "v": …}` or the plain extended-JSON `{"$numberLong": …}`.
+///
+/// TEXT IS READ ONLY WHERE THE KIND SAYS SO. A `text` column of zip codes
+/// holds digits and is not a measurement, and a column of unknown kind is not
+/// promised to be anything.
+pub fn number_of(v: &Value, kind: &str) -> Option<Num> {
+    fn parse(t: &str) -> Option<Num> {
+        let t = t.trim();
+        if let Ok(i) = t.parse::<i128>() {
+            return Some(Num::Int(i));
+        }
+        t.parse::<f64>().ok().filter(|f| f.is_finite()).map(Num::Float)
+    }
+    match v {
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => Some(Num::Int(i as i128)),
+            None => match n.as_u64() {
+                Some(u) => Some(Num::Int(u as i128)),
+                None => n.as_f64().map(Num::Float),
+            },
+        },
+        Value::String(t) if kind_is_numeric(kind) => parse(t),
+        Value::Object(m) => {
+            if let Some(d) = m.get("__int").and_then(Value::as_str) {
+                return parse(d);
+            }
+            if let (Some(k), Some(t)) =
+                (m.get("__ext").and_then(Value::as_str), m.get("v").and_then(Value::as_str))
+            {
+                return match k {
+                    "$numberDecimal" | "$numberDouble" | "$numberLong" | "$numberInt" => parse(t),
+                    _ => None,
+                };
+            }
+            ["$numberDecimal", "$numberDouble", "$numberLong", "$numberInt"]
+                .iter()
+                .find_map(|k| m.get(*k))
+                .and_then(|x| match x {
+                    Value::String(t) => parse(t),
+                    other => number_of(other, ""),
+                })
+        }
+        _ => None,
+    }
+}
+
+/// The same, as the double a chart draws with.
+pub fn numeric_of(v: &Value, kind: &str) -> Option<f64> {
+    number_of(v, kind).map(Num::f64)
 }
 
 /// Order the loaded rows by one column.
@@ -821,34 +875,78 @@ pub fn column_editable(tab: &Tab, col: usize) -> bool {
 /// Within a column, values are compared by what they ARE: numbers numerically,
 /// so 9 comes before 10; everything else by its text. A NULL sorts last either
 /// way, because "no value" is not a small value.
-pub fn sort_rows(rows: &mut [Vec<Value>], col: usize, ascending: bool) {
+///
+/// It is a TOTAL order, which `sort_by` requires and Rust has enforced by
+/// panicking since 1.81. Comparing a number to a string "by whatever works"
+/// gave 2 < "a", "a" < "b" and "b" < 2 when the text happened to be digits —
+/// a cycle — so every value goes into a class first (numbers, then other
+/// values, then NULL), and only values in the same class are compared.
+pub fn sort_rows(rows: &mut [Vec<Value>], col: usize, kind: &str, ascending: bool) {
     rows.sort_by(|a, b| {
-        let (x, y) = (a.get(col), b.get(col));
-        let ord = match (x, y) {
-            (None, None) => std::cmp::Ordering::Equal,
-            (None, _) | (Some(Value::Null), _) if !matches!(y, None | Some(Value::Null)) => {
-                return std::cmp::Ordering::Greater
-            }
-            (_, None) | (_, Some(Value::Null)) if !matches!(x, None | Some(Value::Null)) => {
-                return std::cmp::Ordering::Less
-            }
-            (Some(Value::Number(p)), Some(Value::Number(q))) => p
-                .as_f64()
-                .unwrap_or(f64::NAN)
-                .partial_cmp(&q.as_f64().unwrap_or(f64::NAN))
-                .unwrap_or(std::cmp::Ordering::Equal),
-            (Some(p), Some(q)) => {
-                let (ps, qs) = (cell_sort_key(p), cell_sort_key(q));
-                ps.cmp(&qs)
-            }
-            _ => std::cmp::Ordering::Equal,
-        };
-        if ascending {
-            ord
-        } else {
-            ord.reverse()
+        let (x, y) = (sort_key(a.get(col), kind), sort_key(b.get(col), kind));
+        match (&x, &y) {
+            // NULL is last whichever way: "no value" is not a small value.
+            (SortKey::Null, SortKey::Null) => std::cmp::Ordering::Equal,
+            (SortKey::Null, _) => std::cmp::Ordering::Greater,
+            (_, SortKey::Null) => std::cmp::Ordering::Less,
+            _ if ascending => x.cmp_with(&y),
+            _ => y.cmp_with(&x),
         }
     });
+}
+
+/// What a cell is compared by. See `sort_rows`.
+enum SortKey {
+    Number(Num),
+    Text(String, String),
+    Null,
+}
+
+fn sort_key(v: Option<&Value>, kind: &str) -> SortKey {
+    match v {
+        None | Some(Value::Null) => SortKey::Null,
+        Some(v) => match number_of(v, kind) {
+            Some(n) => SortKey::Number(n),
+            None => SortKey::Text(
+                cell_sort_key(v),
+                match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                },
+            ),
+        },
+    }
+}
+
+impl SortKey {
+    fn cmp_with(&self, other: &SortKey) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (SortKey::Number(a), SortKey::Number(b)) => match (a, b) {
+                // Two integers exactly, so two ids above 2^53 that a double
+                // would call equal still come out in order.
+                (Num::Int(p), Num::Int(q)) => p.cmp(q),
+                // Otherwise by the double — `total_cmp`, so even a NaN has a
+                // place — and an exact tie broken by the variant, so the
+                // order stays transitive across ints and floats.
+                _ => a.f64().total_cmp(&b.f64()).then_with(|| {
+                    let rank = |n: &Num| match n {
+                        Num::Float(_) => (0u8, 0i128),
+                        Num::Int(i) => (1u8, *i),
+                    };
+                    rank(a).cmp(&rank(b))
+                }),
+            },
+            (SortKey::Number(_), _) => Ordering::Less,
+            (_, SortKey::Number(_)) => Ordering::Greater,
+            // Case-insensitively, then by the exact text, so "a" and "A" are
+            // not "equal" in a way that depends on where they started.
+            (SortKey::Text(p, pr), SortKey::Text(q, qr)) => p.cmp(q).then_with(|| pr.cmp(qr)),
+            (SortKey::Null, SortKey::Null) => Ordering::Equal,
+            (SortKey::Null, _) => Ordering::Greater,
+            (_, SortKey::Null) => Ordering::Less,
+        }
+    }
 }
 
 fn cell_sort_key(v: &Value) -> String {
@@ -859,6 +957,31 @@ fn cell_sort_key(v: &Value) -> String {
 }
 
 impl Tab {
+    /// Whether the editor's text may be REPLACED without losing anything.
+    ///
+    /// `text` is what the editor holds now — not `self.sql`, which trails it
+    /// until something reads the editor. Replaceable when it is empty, or when
+    /// it is still exactly what this client last put there itself (`rendered`:
+    /// the browse template's statement, or a history line that was loaded and
+    /// not touched since). Anything else is somebody's typing, and a click in
+    /// History used to write over it with no undo.
+    ///
+    /// Only a statement tab can be: a dashboard, a script, a diagram and a tab
+    /// opened on an object hold something other than a draft, and a tab whose
+    /// write is waiting on a confirmation is in the middle of something.
+    pub fn pristine(&self, text: &str) -> bool {
+        if self.board.is_some()
+            || self.script.is_some()
+            || self.diagram.is_some()
+            || self.object.is_some()
+            || self.pending_write.is_some()
+            || self.confirm.is_some()
+        {
+            return false;
+        }
+        text.trim().is_empty() || text == self.rendered
+    }
+
     pub fn new(id: u64, conn_name: String, driver: String, title: String, meta: Option<&DriverMeta>) -> Self {
         let fields = meta
             .map(|m| {
@@ -878,6 +1001,7 @@ impl Tab {
             sql: String::new(),
             fields,
             call_id: None,
+            run_task: None,
             state: RunState::Idle,
             columns: Vec::new(),
             rows: Vec::new(),
@@ -912,6 +1036,7 @@ impl Tab {
             rendered: String::new(),
             board: None,
             script: None,
+            tool: None,
             diagram: None,
         }
     }
@@ -1201,10 +1326,15 @@ impl ColumnSummary {
 ///
 /// `declared` is whatever the engine said the column is; a driver that knows
 /// beats a guess from values every time, which is why it is asked first.
+///
+/// `col_kind` is the engine's word for the column (see `numeric_of`): a column
+/// whose numbers came over as text is still a column of numbers, and saying
+/// `str` over it is what kept it left-aligned.
 pub fn column_summary(
     rows: &[Vec<Value>],
     col: usize,
     declared: Option<&str>,
+    col_kind: &str,
 ) -> ColumnSummary {
     let total = rows.len();
     let mut present = 0usize;
@@ -1218,7 +1348,11 @@ pub fn column_summary(
             continue;
         }
         present += 1;
-        let k = type_badge(v, declared);
+        let k = match (v, number_of(v, col_kind)) {
+            (Value::String(_), Some(Num::Int(_))) => "int",
+            (Value::String(_), Some(Num::Float(_))) => "num",
+            _ => type_badge(v, declared),
+        };
         match kind {
             None => kind = Some(k),
             Some(prev) if prev != k => mixed = true,
@@ -1321,7 +1455,7 @@ pub fn completions(word: &str, schema: &Schema, keywords: &[&str]) -> Vec<String
         }
         // The case somebody is typing in, not the case of the list: a statement
         // written in lower case should stay in lower case.
-        let shaped = if word.chars().next().map_or(false, |c| c.is_uppercase()) {
+        let shaped = if word.chars().next().is_some_and(|c| c.is_uppercase()) {
             k.to_uppercase()
         } else {
             k.to_string()
@@ -1338,7 +1472,7 @@ fn starts(candidate: &str, prefix: &str) -> bool {
     prefix.is_empty()
         || candidate
             .get(..prefix.len().min(candidate.len()))
-            .map_or(false, |head| head.eq_ignore_ascii_case(prefix))
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 /// A time window ending now, as the two timestamps the engine wants.
@@ -1435,7 +1569,7 @@ pub fn find_tab_for(tabs: &[Tab], conn: &str, name: &str, schema: Option<&str>) 
     tabs.iter().position(|t| {
         t.board.is_none()
             && t.conn_name == conn
-            && t.object.as_ref().map_or(false, |(n, s)| {
+            && t.object.as_ref().is_some_and(|(n, s)| {
                 n == name && s.as_deref() == schema
             })
     })
@@ -1450,6 +1584,65 @@ pub fn find_tab_for(tabs: &[Tab], conn: &str, name: &str, schema: Option<&str>) 
 pub fn mru_touch(mru: &mut Vec<u64>, tab: u64) {
     mru.retain(|x| *x != tab);
     mru.insert(0, tab);
+}
+
+/// The key a tree node's cached inside (fields, indexes, sample, open or shut)
+/// is filed under.
+///
+/// WITH ITS SCHEMA. Keyed by name alone, `public.users` and `audit.users`
+/// were one node: opening the second showed the first one's columns, and the
+/// completion offered them for both. The NAME stays the last part, because
+/// that is the word a statement uses and what the completion reads off it.
+pub fn node_key(conn: &str, kind: &str, name: &str, schema: Option<&str>) -> String {
+    match schema.filter(|s| !s.is_empty()) {
+        Some(sc) => format!("{conn}/{kind}/{sc}/{name}"),
+        None => format!("{conn}/{kind}/{name}"),
+    }
+}
+
+/// The rows a page shows, as `401–600`, and `0` for none — "1–0" was a page
+/// that started after it ended.
+pub fn page_range(from: usize, count: usize) -> String {
+    if count == 0 {
+        "0".to_string()
+    } else {
+        format!("{}\u{2013}{}", from + 1, from + count)
+    }
+}
+
+/// Where the cursor goes when it moves `by` rows over `len` loaded ones.
+///
+/// From NOTHING selected, the first step down lands on the FIRST row and the
+/// first step up on the last — not one past where an unselected cursor was
+/// assumed to be, which made `j` skip row 1 every time. `isize::MAX` / `MIN`
+/// are the jumps to the ends.
+pub fn step_row(now: Option<usize>, by: isize, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let last = len - 1;
+    Some(match (by, now) {
+        (isize::MAX, _) => last,
+        (isize::MIN, _) => 0,
+        (d, None) if d >= 0 => 0,
+        (_, None) => last,
+        (d, Some(n)) => (n as isize).saturating_add(d).clamp(0, last as isize) as usize,
+    })
+}
+
+/// Which tab is in front after the tab at `closed` goes, given the one in
+/// front was `active` and `left` tabs remain.
+///
+/// Closing a tab to the LEFT of the one in front moves every tab after it one
+/// place down, so the index has to move with them — leaving it where it was
+/// put the NEIGHBOUR in front, which is the tab nobody was looking at. Closing
+/// the one in front leaves the one that slid into its place, or the last.
+pub fn active_after_close(active: usize, closed: usize, left: usize) -> usize {
+    if left == 0 {
+        return 0;
+    }
+    let a = if closed < active { active - 1 } else { active };
+    a.min(left - 1)
 }
 
 /// The tab ctrl-tab should go to: the most recent OTHER one that still exists.
@@ -1467,9 +1660,15 @@ pub fn mru_next(mru: &[u64], now: u64, alive: &[u64]) -> Option<u64> {
 /// either — three drafts called Draft cannot be told apart, which is the same
 /// fault the saved-query name had.
 pub fn draft_title(sql: &str) -> String {
+    draft_title_or(sql, "Draft")
+}
+
+/// `draft_title`, with the word for an EMPTY one given — the window's own
+/// language's, so a blank draft is not "Draft" in a Bulgarian window.
+pub fn draft_title_or(sql: &str, empty: &str) -> String {
     let one_line = sql.split_whitespace().collect::<Vec<_>>().join(" ");
     if one_line.is_empty() {
-        return "Draft".into();
+        return empty.into();
     }
     let cut: String = one_line.chars().take(40).collect();
     if cut.chars().count() < one_line.chars().count() {
@@ -1637,19 +1836,6 @@ pub fn cell_align(kind: &str) -> Align {
     }
 }
 
-/// How many lines a column heading needs.
-///
-/// Two when there is something to say beyond the name: the type it holds, or
-/// that some of its cells are empty. One otherwise — a header that is always
-/// two lines tall spends a row of the grid on white space.
-pub fn header_rows(sum: &ColumnSummary) -> usize {
-    if sum.kind == "null" && sum.present == sum.total {
-        1
-    } else {
-        2
-    }
-}
-
 /// A one-line preview of a value, for a collapsed tree node.
 pub fn preview(v: &Value) -> String {
     match v {
@@ -1685,6 +1871,112 @@ pub fn preview(v: &Value) -> String {
             }
         }
         other => other.to_string(),
+    }
+}
+
+/// One printed line of a JSON document, for a view that folds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsonLine {
+    /// How many levels in.
+    pub depth: usize,
+    /// The line itself, without its indent.
+    pub text: String,
+    /// Where the object or array this line OPENS sits — `.rating.test` — so
+    /// it can be folded; `None` on every other line.
+    pub fold: Option<String>,
+    /// Whether that object or array is shown open.
+    pub open: bool,
+}
+
+/// A document as the lines a pretty printer would give it, with every
+/// object and array that holds anything marked as a place to fold, and the
+/// ones `shut` names drawn on one line as `{…3}`.
+///
+/// Its own printer rather than serde's split at newlines: a folded value has
+/// to come out as one line WITH the comma that follows it, and which line is
+/// whose is exactly what splitting text throws away. Unfolded, the lines are
+/// serde's own, character for character — see the test.
+pub fn json_lines(v: &Value, shut: &dyn Fn(&str) -> bool) -> Vec<JsonLine> {
+    fn scalar(v: &Value) -> String {
+        serde_json::to_string(v).unwrap_or_default()
+    }
+    fn walk(
+        v: &Value,
+        lead: String,
+        tail: &str,
+        path: &str,
+        depth: usize,
+        shut: &dyn Fn(&str) -> bool,
+        out: &mut Vec<JsonLine>,
+    ) {
+        let (open_c, close_c, n) = match v {
+            Value::Object(m) if !m.is_empty() => ('{', '}', m.len()),
+            Value::Array(a) if !a.is_empty() => ('[', ']', a.len()),
+            other => {
+                out.push(JsonLine { depth, text: format!("{lead}{}{tail}", scalar(other)), fold: None, open: false });
+                return;
+            }
+        };
+        if shut(path) {
+            out.push(JsonLine {
+                depth,
+                text: format!("{lead}{open_c}\u{2026}{n}{close_c}{tail}"),
+                fold: Some(path.to_string()),
+                open: false,
+            });
+            return;
+        }
+        out.push(JsonLine { depth, text: format!("{lead}{open_c}"), fold: Some(path.to_string()), open: true });
+        match v {
+            Value::Object(m) => {
+                for (i, (k, val)) in m.iter().enumerate() {
+                    let comma = if i + 1 < n { "," } else { "" };
+                    let lead = format!("{}: ", scalar(&Value::String(k.clone())));
+                    walk(val, lead, comma, &format!("{path}.{k}"), depth + 1, shut, out);
+                }
+            }
+            Value::Array(a) => {
+                for (i, val) in a.iter().enumerate() {
+                    let comma = if i + 1 < n { "," } else { "" };
+                    walk(val, String::new(), comma, &format!("{path}.{i}"), depth + 1, shut, out);
+                }
+            }
+            _ => {}
+        }
+        out.push(JsonLine { depth, text: format!("{close_c}{tail}"), fold: None, open: false });
+    }
+    let mut out = Vec::new();
+    walk(v, String::new(), "", "", 0, shut, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod json_lines_tests {
+    use super::*;
+
+    /// Nothing folded, the lines ARE serde's pretty print.
+    #[test]
+    fn unfolded_it_prints_what_serde_prints() {
+        let v: Value = serde_json::from_str(
+            r#"{"a":1,"b":{"c":[1,{"d":null}],"e":{}},"f":[],"g":"x\"y"}"#,
+        )
+        .unwrap();
+        let lines = json_lines(&v, &|_| false);
+        let text: Vec<String> = lines.iter().map(|l| format!("{}{}", "  ".repeat(l.depth), l.text)).collect();
+        assert_eq!(text.join("\n"), serde_json::to_string_pretty(&v).unwrap());
+        // Empty ones have nothing to fold.
+        assert!(lines.iter().all(|l| l.fold.as_deref() != Some(".f")));
+    }
+
+    /// A folded value is one line, and keeps the comma after it.
+    #[test]
+    fn a_folded_value_is_one_line_with_its_comma() {
+        let v: Value = serde_json::from_str(r#"{"b":{"c":1,"d":2},"z":3}"#).unwrap();
+        let lines = json_lines(&v, &|p| p == ".b");
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["{", "\"b\": {\u{2026}2},", "\"z\": 3", "}"]);
+        assert_eq!(lines[1].fold.as_deref(), Some(".b"));
+        assert!(!lines[1].open);
     }
 }
 
@@ -1779,15 +2071,15 @@ pub fn respawn_delay(attempt: u32) -> Option<std::time::Duration> {
 /// or nothing — and the only symptom is a connection that fails later with a
 /// message about the host. An empty field IS the default, because a field
 /// nobody touched is a question nobody answered; anything else must parse.
-pub fn parse_port(text: &str, default: u16) -> Result<u16, String> {
+pub fn parse_port(text: &str, default: u16) -> Result<u16, crate::i18n::Said> {
     let t = text.trim();
     if t.is_empty() {
         return Ok(default);
     }
     match t.parse::<u16>() {
-        Ok(0) => Err("port 0 is not a port".into()),
+        Ok(0) => Err(crate::i18n::Said::new("port.zero")),
         Ok(n) => Ok(n),
-        Err(_) => Err(format!("\"{t}\" is not a port number (1-65535)")),
+        Err(_) => Err(crate::i18n::Said::new("port.bad").with("text", t)),
     }
 }
 
@@ -1811,13 +2103,14 @@ pub enum Settle {
 ///
 /// A cancelled call is finished with a REASON rather than silently: a row that
 /// just stops counting cannot be told apart from one that succeeded.
-pub fn task_settled(state: &str, error: Option<&str>) -> Settle {
+pub fn task_settled(state: &str, error: Option<&str>, lang: crate::i18n::Lang) -> Settle {
     match state {
         "done" => Settle::Finished(None),
+        // The engine's own message when it gave one; the stand-in is a word.
         "failed" => Settle::Finished(Some(
-            error.filter(|e| !e.trim().is_empty()).unwrap_or("query failed").to_string(),
+            error.filter(|e| !e.trim().is_empty()).unwrap_or(lang.tr("task.failed")).to_string(),
         )),
-        "cancelled" => Settle::Finished(Some("cancelled".to_string())),
+        "cancelled" => Settle::Finished(Some(lang.tr("task.cancelled").to_string())),
         _ => Settle::Running,
     }
 }
@@ -1870,6 +2163,36 @@ pub fn link_label(encrypted: bool, tunneled: bool) -> Link {
 /// between the two calls (a view replaced under it), and an engine older than
 /// `classify` only ever refuses at `execute`. Either way the answer carries the
 /// reason, and a reason is something to show rather than a red line to read.
+/// Which of the statements the engine split `text` into holds byte `at`.
+///
+/// The engine answers with the statements, not where they are, so each is
+/// found in the text IN ORDER — the second `select 1;` of a file is the one
+/// after the first. The caret in the gap after a statement (on its `;`, or the
+/// blank line below) means that statement: it is the one just written. Before
+/// the first, the first. `None` only when a statement cannot be found at all,
+/// which a split that rewrote the text (a `DELIMITER` line taken out) can do.
+pub fn statement_at(text: &str, stmts: &[String], at: usize) -> Option<usize> {
+    let mut from = 0usize;
+    let mut best = None;
+    for (i, s) in stmts.iter().enumerate() {
+        let needle = s.trim();
+        if needle.is_empty() {
+            continue;
+        }
+        let start = from + text.get(from..)?.find(needle)?;
+        let end = start + needle.len();
+        if at < start {
+            return Some(best.unwrap_or(i));
+        }
+        best = Some(i);
+        if at <= end {
+            return best;
+        }
+        from = end;
+    }
+    best
+}
+
 pub fn needs_confirm_from_error(error: &str) -> Option<String> {
     error
         .strip_prefix("needs confirming:")
@@ -1893,8 +2216,132 @@ pub fn pick_target(active_tab_conn: Option<&str>, connected: &[String]) -> Optio
     }
 }
 
+/// The word for a reusable profile's KIND, as the catalogue has it. Spelled
+/// out rather than built with `format!`, so the catalogue test can see the
+/// keys are used and a new kind cannot quietly show its raw id.
+pub fn profile_kind_key(kind: &str) -> &'static str {
+    match kind {
+        "proxy" => "pkind.proxy",
+        _ => "pkind.tunnel",
+    }
+}
+
+/// What the wallet did, as the catalogue says it (see `profile_kind_key`).
+pub fn wallet_did_key(what: &str) -> &'static str {
+    match what {
+        "made" => "wallet.was_made",
+        "locked" => "wallet.was_locked",
+        _ => "wallet.was_unlocked",
+    }
+}
+
+/// Now, as the store writes its times: whole seconds since the epoch.
+pub fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// The local time zone's offset from UTC, in seconds, read ONCE.
+///
+/// The store writes its times as UTC seconds and this client has no calendar
+/// library; `date +%z` is the system's own answer, on every system this runs
+/// on, and it is asked once rather than per row. A system with no `date` gets
+/// UTC, which is wrong by the offset and nothing worse.
+pub fn local_offset() -> i64 {
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        std::process::Command::new("date")
+            .arg("+%z")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|z| parse_offset(z.trim()))
+            .unwrap_or(0)
+    })
+}
+
+/// `+0200` → 7200, `-0530` → -19800.
+pub fn parse_offset(z: &str) -> Option<i64> {
+    let (sign, rest) = match z.as_bytes().first()? {
+        b'+' => (1, &z[1..]),
+        b'-' => (-1, &z[1..]),
+        _ => return None,
+    };
+    if rest.len() != 4 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let h: i64 = rest[..2].parse().ok()?;
+    let m: i64 = rest[2..].parse().ok()?;
+    Some(sign * (h * 3600 + m * 60))
+}
+
+/// When something happened, for a column of times: the clock alone for today,
+/// the day and month before it for anything older. A list of the last hour
+/// does not need a date on every line; a list that reaches back to last week
+/// does on the lines that are from last week.
+pub fn clock(ts: i64, now: i64, offset: i64) -> String {
+    let (t, n) = (ts + offset, now + offset);
+    let (day, secs) = (t.div_euclid(86_400), t.rem_euclid(86_400));
+    let time = format!("{:02}:{:02}:{:02}", secs / 3600, secs % 3600 / 60, secs % 60);
+    if day == n.div_euclid(86_400) {
+        return time;
+    }
+    let (_, m, d) = civil(day);
+    format!("{d:02}.{m:02} {}", &time[..5])
+}
+
+/// Days since 1970-01-01 to (year, month, day). Howard Hinnant's algorithm.
+fn civil(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn offsets_are_read_both_ways() {
+        assert_eq!(parse_offset("+0200"), Some(7200));
+        assert_eq!(parse_offset("-0530"), Some(-19_800));
+        assert_eq!(parse_offset("UTC"), None);
+    }
+
+    #[test]
+    fn today_is_a_clock_and_older_has_a_date() {
+        // 2026-12-16 15:04:05 UTC.
+        let ts = 1_797_433_445;
+        assert_eq!(clock(ts, ts + 60, 0), "15:04:05");
+        assert_eq!(clock(ts, ts + 60, 7200), "17:04:05");
+        assert_eq!(clock(ts, ts + 86_400 * 2, 0), "16.12 15:04");
+        assert_eq!(civil(0), (1970, 1, 1));
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_statement_under_the_caret_is_found_in_order() {
+        let text = "select 1;\n\nselect 1;\nupdate t set a = 2";
+        let stmts: Vec<String> = ["select 1", "select 1", "update t set a = 2"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(statement_at(text, &stmts, 0), Some(0));
+        assert_eq!(statement_at(text, &stmts, 9), Some(0), "on the semicolon");
+        assert_eq!(statement_at(text, &stmts, 10), Some(0), "the blank line after it");
+        assert_eq!(statement_at(text, &stmts, 13), Some(1), "the SECOND select 1");
+        assert_eq!(statement_at(text, &stmts, text.len()), Some(2));
+        assert_eq!(statement_at("  x", &["x".to_string()], 0), Some(0), "before the first");
+        assert_eq!(statement_at("abc", &["zzz".to_string()], 1), None);
+    }
     use super::pick_target;
 
     /// Three tries, each further apart, and then the window stops trying.
@@ -2310,28 +2757,7 @@ mod tests {
         }
     }
 
-    /// A heading is two lines only when it has something to say on the second.
-    #[test]
-    fn a_heading_earns_its_second_line() {
-        use super::ColumnSummary;
-        // Nothing known and nothing missing: one line.
-        assert_eq!(
-            super::header_rows(&ColumnSummary { kind: "null", present: 10, total: 10 }),
-            1
-        );
-        // A type to name.
-        assert_eq!(
-            super::header_rows(&ColumnSummary { kind: "int", present: 10, total: 10 }),
-            2
-        );
-        // Or gaps to report, even with no type.
-        assert_eq!(
-            super::header_rows(&ColumnSummary { kind: "null", present: 3, total: 10 }),
-            2
-        );
-    }
-
-    /// A mistyped port must not quietly become 22.    /// A mistyped port must not quietly become 22.
+    /// A mistyped port must not quietly become 22.
     #[test]
     fn a_port_that_is_not_a_number_is_refused() {
         assert_eq!(super::parse_port("2222", 22), Ok(2222));
@@ -2351,25 +2777,25 @@ mod tests {
     #[test]
     fn a_task_is_told_how_its_call_ended() {
         use super::Settle;
-        assert_eq!(super::task_settled("done", None), Settle::Finished(None));
+        assert_eq!(super::task_settled("done", None, crate::i18n::Lang::English), Settle::Finished(None));
         assert_eq!(
-            super::task_settled("failed", Some("no such table")),
+            super::task_settled("failed", Some("no such table"), crate::i18n::Lang::English),
             Settle::Finished(Some("no such table".into()))
         );
         assert_eq!(
-            super::task_settled("failed", None),
+            super::task_settled("failed", None, crate::i18n::Lang::English),
             Settle::Finished(Some("query failed".into())),
             "a failure with no words is still a failure"
         );
         assert_eq!(
-            super::task_settled("failed", Some("   ")),
+            super::task_settled("failed", Some("   "), crate::i18n::Lang::English),
             Settle::Finished(Some("query failed".into()))
         );
         assert_eq!(
-            super::task_settled("cancelled", None),
+            super::task_settled("cancelled", None, crate::i18n::Lang::English),
             Settle::Finished(Some("cancelled".into()))
         );
-        assert_eq!(super::task_settled("running", None), Settle::Running);
+        assert_eq!(super::task_settled("running", None, crate::i18n::Lang::English), Settle::Running);
     }
 
     /// The whole point of settling an orphan: a running task keeps the window
@@ -2442,65 +2868,6 @@ mod tests {
         // A tab whose connection dropped: nothing, rather than another database.
         assert_eq!(pick_target(Some("gone"), &open), None);
         assert_eq!(pick_target(None, &[]), None);
-    }
-
-    fn an_audit_row() -> lode_proto::AuditRow {
-        serde_json::from_value(serde_json::json!({
-            "id": 1,
-            "path": "conn.connect",
-            "statement": "mongodb 127.0.0.1:27017",
-            "outcome": "connected",
-            "conn": "neterra-mongo",
-        }))
-        .expect("an audit row parses")
-    }
-
-    /// A record drawn on two lines gets a box for two lines.
-    ///
-    /// The audit panel drew two lines in a box sized for one: records overlapped,
-    /// descenders were cut, and a hovered second line lay across its neighbour.
-    /// The history panel, which draws the same two lines as two plain children,
-    /// was fine — so the fault was in this row and not in the scale.
-    #[test]
-    fn an_audit_record_is_as_tall_as_the_lines_it_has() {
-        let a = an_audit_row();
-
-        // Closed: the statement and the detail line. Two.
-        let parts = audit_parts(&a, false);
-        assert_eq!(parts.len(), 2, "{parts:#?}");
-        assert_eq!(parts[0].outcome.as_deref(), Some("connected"));
-        assert!(parts[0].text.contains("127.0.0.1"));
-        assert_eq!(parts[1].outcome, None, "the outcome column is on the first line only");
-        assert!(parts[1].text.contains("neterra-mongo") && parts[1].text.contains("conn.connect"));
-        assert!(parts.iter().all(|p| !p.wraps), "a closed record is cut, not wrapped");
-
-        // And the box is for TWO, not one.
-        let (line_h, pad) = (20.0_f32, 2.0_f32);
-        assert_eq!(audit_row_h(&parts, line_h, pad), 2.0 * line_h + 2.0 * pad);
-        assert!(
-            audit_row_h(&parts, line_h, pad) > line_h + 2.0 * pad,
-            "one line of room for two lines of text is the bug"
-        );
-
-        // A record with no statement still has both lines.
-        let mut empty = an_audit_row();
-        empty.statement = String::new();
-        let parts = audit_parts(&empty, false);
-        assert_eq!(parts.len(), 2);
-        assert!(parts[0].text.contains("not kept"));
-
-        // Opened: the reason and the shape join in, and the reason WRAPS — a
-        // refusal shortened to fit has stopped explaining itself.
-        let mut open_row = an_audit_row();
-        open_row.reason = Some("read only: refuses a harmless INSERT".into());
-        open_row.fingerprint = Some("a1b2c3".into());
-        let parts = audit_parts(&open_row, true);
-        assert!(parts.len() > 2, "{parts:#?}");
-        assert!(parts.iter().any(|p| p.wraps), "the reason must be free to wrap");
-        // A wrapping part is NOT counted into the fixed height, because its own
-        // height is whatever the text needs.
-        let fixed = parts.iter().filter(|p| !p.wraps).count();
-        assert_eq!(audit_row_h(&parts, line_h, pad), fixed as f32 * line_h + 2.0 * pad);
     }
 
     /// A tooltip appears where text is CUT and nowhere else.
@@ -2766,7 +3133,7 @@ mod tests {
         assert_eq!(shape.label, 0);
 
         let bad = vec![vec![json!("a"), json!(1)], vec![json!("b"), json!("oops")]];
-        let e = ChartShape::of(&cols, &bad).unwrap_err();
+        let e = ChartShape::of(&cols, &bad).unwrap_err().to_string();
         assert!(e.contains("no column"), "{e}");
     }
 
@@ -2781,7 +3148,7 @@ mod tests {
 
     #[test]
     fn an_empty_result_says_so_rather_than_drawing_nothing() {
-        let e = ChartShape::of(&[col("a")], &[]).unwrap_err();
+        let e = ChartShape::of(&[col("a")], &[]).unwrap_err().to_string();
         assert!(e.contains("nothing has been loaded"), "{e}");
     }
 
@@ -2790,10 +3157,10 @@ mod tests {
     #[test]
     fn the_axis_includes_zero() {
         let rows = vec![vec![json!(10)], vec![json!(12)]];
-        assert_eq!(value_range(&rows, 0), (0.0, 12.0));
+        assert_eq!(value_range(&rows, 0, ""), (0.0, 12.0));
 
         let with_negatives = vec![vec![json!(-5)], vec![json!(12)]];
-        assert_eq!(value_range(&with_negatives, 0), (-5.0, 12.0));
+        assert_eq!(value_range(&with_negatives, 0, ""), (-5.0, 12.0));
     }
 
     /// All the same value still draws: a flat chart is a fact about the data,
@@ -2801,14 +3168,14 @@ mod tests {
     #[test]
     fn a_flat_column_still_has_a_range() {
         let rows = vec![vec![json!(7)], vec![json!(7)]];
-        let (lo, hi) = value_range(&rows, 0);
+        let (lo, hi) = value_range(&rows, 0, "");
         assert!(hi > lo);
     }
 
     #[test]
     fn an_untouched_builder_changes_nothing() {
         let b = Builder::default();
-        assert!(b.is_empty());
+        assert!(b.columns.is_empty() && b.conds.is_empty() && b.order.is_none());
         let (cols, clauses) = b.render(&ops());
         assert_eq!(cols, "");
         assert!(clauses.is_empty());
@@ -2819,14 +3186,30 @@ mod tests {
         let b = Builder {
             columns: vec!["id".into(), "name".into()],
             conds: vec![
-                Cond { col: "balance".into(), op: 0, value: "0".into() },
-                Cond { col: "note".into(), op: 1, value: String::new() },
+                Cond { id: 1, col: "balance".into(), op: 0, value: "0".into() },
+                Cond { id: 2, col: "note".into(), op: 1, value: String::new() },
             ],
             order: Some(("balance".into(), false)),
+            next_id: 2,
         };
         let (cols, clauses) = b.render(&ops());
         assert_eq!(cols, "id, name");
         assert_eq!(clauses, vec!["WHERE balance = 0 AND note IS NULL", "ORDER BY balance DESC"]);
+    }
+
+    /// Removing a condition leaves every OTHER one with its own id, so the
+    /// value box keyed by that id still belongs to it.
+    #[test]
+    fn a_removed_condition_does_not_move_the_others() {
+        let mut b = Builder::default();
+        let (a, m, z) = (b.add("age".into()), b.add("name".into()), b.add("city".into()));
+        assert!(b.remove(a));
+        assert_eq!(b.conds.iter().map(|c| c.id).collect::<Vec<_>>(), vec![m, z]);
+        assert_eq!(b.cond_mut(m).map(|c| c.col.clone()), Some("name".into()));
+        // An id is never handed out twice, even after a removal.
+        let n = b.add("x".into());
+        assert!(n != a && n != m && n != z);
+        assert!(!b.remove(a), "already gone");
     }
 
     /// A filter someone is halfway through typing is left OUT. Rendering it
@@ -2835,7 +3218,7 @@ mod tests {
     #[test]
     fn a_half_typed_condition_is_left_out() {
         let b = Builder {
-            conds: vec![Cond { col: "name".into(), op: 0, value: "   ".into() }],
+            conds: vec![Cond { id: 1, col: "name".into(), op: 0, value: "   ".into() }],
             ..Default::default()
         };
         let (_, clauses) = b.render(&ops());
@@ -2847,7 +3230,7 @@ mod tests {
     #[test]
     fn an_operator_without_a_value_still_renders() {
         let b = Builder {
-            conds: vec![Cond { col: "note".into(), op: 1, value: String::new() }],
+            conds: vec![Cond { id: 1, col: "note".into(), op: 1, value: String::new() }],
             ..Default::default()
         };
         let (_, clauses) = b.render(&ops());
@@ -2869,7 +3252,7 @@ mod tests {
     fn a_table_with_no_key_says_why_it_cannot_be_edited() {
         let mut t = table_tab();
         t.meta_columns = vec![tabcol("id", false), tabcol("name", false)];
-        let e = row_key(&t, 0).unwrap_err();
+        let e = row_key(&t, 0).unwrap_err().to_string();
         assert!(e.contains("no primary key"), "{e}");
         assert!(e.contains("guess"), "it has to say what the alternative would be: {e}");
     }
@@ -2881,7 +3264,7 @@ mod tests {
         let mut t = table_tab();
         t.columns = vec![col("name")];
         t.rows = vec![vec![json!("Ada")]];
-        let e = row_key(&t, 0).unwrap_err();
+        let e = row_key(&t, 0).unwrap_err().to_string();
         assert!(e.contains("id"), "{e}");
         assert!(e.contains("cannot be addressed"), "{e}");
     }
@@ -2890,7 +3273,7 @@ mod tests {
     fn a_typed_tab_is_not_a_table() {
         let m = meta("sqlite", true, false);
         let t = Tab::new(1, "c".into(), "sqlite".into(), "x".into(), Some(&m));
-        let e = row_key(&t, 0).unwrap_err();
+        let e = row_key(&t, 0).unwrap_err().to_string();
         assert!(e.contains("statement, not a table"), "{e}");
     }
 
@@ -2967,21 +3350,143 @@ mod tests {
             vec![Value::Null],
             vec![json!(100)],
         ];
-        sort_rows(&mut rows, 0, true);
+        sort_rows(&mut rows, 0, "", true);
         assert_eq!(rows[0][0], json!(9), "9 before 10, not \"10\" before \"9\"");
         assert_eq!(rows[1][0], json!(10));
         assert_eq!(rows[2][0], json!(100));
         assert_eq!(rows[3][0], Value::Null, "NULL last ascending");
 
-        sort_rows(&mut rows, 0, false);
+        sort_rows(&mut rows, 0, "", false);
         assert_eq!(rows[0][0], json!(100));
         assert_eq!(rows[3][0], Value::Null, "NULL last descending too");
+    }
+
+    /// Postgres hands every value over as text; the column's kind is what says
+    /// the text is a number. Before, "10" sorted before "9" and no chart drew.
+    #[test]
+    fn numbers_that_came_as_text_are_numbers_where_the_kind_says_so() {
+        assert_eq!(numeric_of(&json!("42"), "integer"), Some(42.0));
+        assert_eq!(numeric_of(&json!(" 1.5 "), "float"), Some(1.5));
+        // A text column of digits is a column of codes, not of measurements.
+        assert_eq!(numeric_of(&json!("42"), "text"), None);
+        assert_eq!(numeric_of(&json!("42"), ""), None);
+        assert_eq!(numeric_of(&json!("n/a"), "integer"), None);
+        // The engine's tags, whatever the kind.
+        assert_eq!(numeric_of(&json!({"__int": "9007199254740993"}), ""), Some(9007199254740993.0));
+        assert_eq!(numeric_of(&json!({"__ext": "$numberDecimal", "v": "2.5"}), ""), Some(2.5));
+        assert_eq!(numeric_of(&json!({"$numberLong": "7"}), ""), Some(7.0));
+        assert_eq!(numeric_of(&json!({"__oid": "abc"}), ""), None);
+        assert_eq!(numeric_of(&json!(true), "integer"), None);
+
+        let mut rows = vec![vec![json!("10")], vec![json!("9")], vec![json!("100")]];
+        sort_rows(&mut rows, 0, "integer", true);
+        assert_eq!(rows, vec![vec![json!("9")], vec![json!("10")], vec![json!("100")]]);
+        assert_eq!(value_range(&rows, 0, "integer"), (0.0, 100.0));
+        assert_eq!(column_summary(&rows, 0, Some("int4"), "integer").kind, "int");
+    }
+
+    /// Two integers above 2^53 that a double cannot tell apart still sort.
+    #[test]
+    fn big_integers_sort_exactly() {
+        let mut rows = vec![
+            vec![json!({"__int": "9007199254740993"})],
+            vec![json!({"__int": "9007199254740992"})],
+        ];
+        sort_rows(&mut rows, 0, "", true);
+        assert_eq!(rows[0][0], json!({"__int": "9007199254740992"}));
+    }
+
+    /// A mixed column is a TOTAL order — numbers, then everything else, then
+    /// NULL — so `sort_by` has nothing to panic about. Checked the hard way:
+    /// every triple is transitive and every pair antisymmetric.
+    #[test]
+    fn a_mixed_column_sorts_in_a_total_order() {
+        let vals = vec![
+            json!(2), json!("a"), json!("10"), json!(1.5), json!("B"), json!("b"),
+            Value::Null, json!(true), json!({"__int": "3"}), json!(2.0), json!([1]),
+            json!(f64::MAX),
+        ];
+        let key = |v: &Value| sort_key(Some(v), "");
+        for a in &vals {
+            for b in &vals {
+                let ab = key(a).cmp_with(&key(b));
+                assert_eq!(ab, key(b).cmp_with(&key(a)).reverse(), "{a} vs {b}");
+                for c in &vals {
+                    if ab.is_le() && key(b).cmp_with(&key(c)).is_le() {
+                        assert!(key(a).cmp_with(&key(c)).is_le(), "{a} <= {b} <= {c}");
+                    }
+                }
+            }
+        }
+        let mut rows: Vec<Vec<Value>> = vals.iter().cloned().map(|v| vec![v]).collect();
+        sort_rows(&mut rows, 0, "", true);
+        assert_eq!(rows[0][0], json!(1.5));
+        assert_eq!(rows.last().unwrap()[0], Value::Null);
+        sort_rows(&mut rows, 0, "", false);
+        assert_eq!(rows.last().unwrap()[0], Value::Null, "NULL last descending too");
+    }
+
+    /// A draft is replaced only when there is nothing in it to lose.
+    #[test]
+    fn only_a_pristine_draft_is_written_over() {
+        let mut t = Tab::new(1, "c".into(), "sqlite".into(), "q".into(), None);
+        assert!(t.pristine(""), "an empty editor");
+        assert!(t.pristine("  \n"), "white space is nothing");
+        assert!(!t.pristine("select 1"), "somebody's typing");
+        t.rendered = "select * from users".into();
+        assert!(t.pristine("select * from users"), "what this client put there");
+        assert!(!t.pristine("select * from users where id = 1"), "and then edited");
+        t.diagram = Some(Diagram { tables: vec![], waiting: 0, total: 0, zoom: 1.0, drag: None });
+        assert!(!t.pristine(""), "a diagram has no draft to replace");
+    }
+
+    /// Two tables of one name in two schemas are two nodes.
+    #[test]
+    fn a_node_key_carries_its_schema() {
+        let a = node_key("pg", "table", "users", Some("public"));
+        let b = node_key("pg", "table", "users", Some("audit"));
+        assert_ne!(a, b);
+        assert_eq!(a.rsplit('/').next(), Some("users"), "the name stays last");
+        assert_eq!(node_key("sq", "table", "t", None), "sq/table/t");
+        assert_eq!(node_key("sq", "table", "t", Some("")), "sq/table/t");
+    }
+
+    #[test]
+    fn an_empty_page_is_not_one_to_zero() {
+        assert_eq!(page_range(0, 0), "0");
+        assert_eq!(page_range(400, 200), "401\u{2013}600");
+    }
+
+    /// The first press from nothing lands on the first row, not the second.
+    #[test]
+    fn a_cursor_with_nothing_selected_starts_at_an_end() {
+        assert_eq!(step_row(None, 1, 5), Some(0));
+        assert_eq!(step_row(None, -1, 5), Some(4));
+        assert_eq!(step_row(Some(0), 1, 5), Some(1));
+        assert_eq!(step_row(Some(4), 1, 5), Some(4));
+        assert_eq!(step_row(Some(2), isize::MIN, 5), Some(0));
+        assert_eq!(step_row(None, isize::MAX, 5), Some(4));
+        assert_eq!(step_row(None, 1, 0), None);
+    }
+
+    /// The tab in front stays in front when another one closes.
+    #[test]
+    fn closing_a_tab_keeps_the_one_in_front() {
+        // [a b C d] close a → [b C d], C is now at 1.
+        assert_eq!(active_after_close(2, 0, 3), 1);
+        // close d, to the right: C stays at 2.
+        assert_eq!(active_after_close(2, 3, 3), 2);
+        // close C itself: d slides into its place.
+        assert_eq!(active_after_close(2, 2, 3), 2);
+        // close the last one while it is in front: the new last.
+        assert_eq!(active_after_close(3, 3, 3), 2);
+        assert_eq!(active_after_close(0, 0, 0), 0);
     }
 
     #[test]
     fn text_sorts_case_insensitively() {
         let mut rows = vec![vec![json!("beta")], vec![json!("Alpha")], vec![json!("gamma")]];
-        sort_rows(&mut rows, 0, true);
+        sort_rows(&mut rows, 0, "", true);
         assert_eq!(rows[0][0], json!("Alpha"));
         assert_eq!(rows[1][0], json!("beta"));
         assert_eq!(rows[2][0], json!("gamma"));
@@ -3088,39 +3593,38 @@ mod tests {
             vec![json!({"__oid": "c"}), json!(null), json!(9)],
         ];
 
-        let id = column_summary(&rows, 0, None);
+        let id = column_summary(&rows, 0, None, "");
         assert_eq!(id.kind, "oid");
         assert_eq!((id.present, id.total), (3, 3));
         assert_eq!(id.percent(), 100);
 
         // A null is NOT the field being present: for a document store the
         // difference between "missing" and "there and empty" is the point.
-        let country = column_summary(&rows, 1, None);
+        let country = column_summary(&rows, 1, None, "");
         assert_eq!(country.kind, "str");
         assert_eq!((country.present, country.total), (2, 3));
         assert_eq!(country.percent(), 67);
 
-        let note = column_summary(&rows, 2, None);
+        let note = column_summary(&rows, 2, None, "");
         assert_eq!(note.kind, "int");
         assert_eq!((note.present, note.total), (2, 3));
 
         // More than one type is "mixed", not whichever came first — that is the
         // answer somebody needs to see, since it is the surprising one.
         let messy: Vec<Vec<Value>> = vec![vec![json!(1)], vec![json!("x")]];
-        assert_eq!(column_summary(&messy, 0, None).kind, "mixed");
+        assert_eq!(column_summary(&messy, 0, None, "").kind, "mixed");
 
         // What the driver declares beats a guess from values.
         let declared: Vec<Vec<Value>> = vec![vec![json!("2026-01-01")]];
-        assert_eq!(column_summary(&declared, 0, Some("timestamp")).kind, "date");
+        assert_eq!(column_summary(&declared, 0, Some("timestamp"), "").kind, "date");
 
         // Nothing at all does not divide by zero, and says nothing rather than
         // inventing a type.
         let empty: Vec<Vec<Value>> = vec![];
-        let s = column_summary(&empty, 0, None);
+        let s = column_summary(&empty, 0, None, "");
         assert_eq!((s.kind, s.present, s.total, s.percent()), ("null", 0, 0, 0));
     }
 
-    #[test]
     /// Every kind a badge can be has a mark, and a key is a key first.
     ///
     /// The marks are SCANNED rather than read, so two kinds sharing one would
@@ -3148,6 +3652,9 @@ mod tests {
         assert_eq!(distinct.len(), 6, "{distinct:?}");
     }
 
+    /// What the driver DECLARED wins over what the value looks like. It had
+    /// lost its `#[test]` to the test above it and was never run.
+    #[test]
     fn type_badges_prefer_what_the_driver_said() {
         assert_eq!(type_badge(&json!("x"), Some("ObjectId")), "oid");
         assert_eq!(type_badge(&json!("x"), Some("timestamp")), "date");

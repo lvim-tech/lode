@@ -22,6 +22,8 @@ use serde_json::Value;
 /// stays correct.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Target {
+    /// The column of one builder condition: the object's columns to pick from.
+    CondColumn { tab: u64, cond: u64, columns: Vec<String> },
     /// A saved connection, whether it is open, and whether the engine is new
     /// enough to file it in a folder.
     Connection { name: String, live: bool, folders: bool },
@@ -121,6 +123,9 @@ pub enum Act {
     DuplicateTab(u64),
     OpenSaved { conn: String, name: String, kind: SavedKind },
     RemoveSaved { conn: String, name: String, kind: SavedKind },
+    /// A column chosen for one condition of a tab's builder, by the
+    /// condition's stable id.
+    PickCondColumn { tab: u64, cond: u64, column: String },
 }
 
 /// One line of the menu.
@@ -311,6 +316,13 @@ pub fn menu_for(target: &Target) -> Vec<Item> {
                 },
             ]
         }
+        // One line per column, the current one first in the list's own
+        // order: a picker that was a chip stepping one column per click took
+        // thirty clicks to reach the thirtieth.
+        Target::CondColumn { tab, cond, columns } => columns
+            .iter()
+            .map(|c| Item::named(c.clone(), Act::PickCondColumn { tab: *tab, cond: *cond, column: c.clone() }))
+            .collect(),
         Target::Tab { tab, others } => {
             let tab = *tab;
             vec![

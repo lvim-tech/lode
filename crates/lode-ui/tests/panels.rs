@@ -38,11 +38,20 @@ fn rail_arms(text: &str) -> Vec<(String, String)> {
     // the first `match self.rail` found that one and answered zero arms —
     // which would have passed as "nothing to check" if the count were not
     // asserted.
-    let from = text.find("fn panel_el").unwrap_or(0);
-    let Some(start) = text[from..].find("match self.rail {").map(|i| i + from) else {
+    //
+    // And the one in `info_body`: the information moved out of the panel into
+    // a tab, and its arms must hand back what they drew all the same.
+    let mut out = arms_in(text, "fn panel_el", "match self.rail {");
+    out.extend(arms_in(text, "fn info_body", "match mode {"));
+    out
+}
+
+fn arms_in(text: &str, func: &str, head: &str) -> Vec<(String, String)> {
+    let from = text.find(func).unwrap_or(0);
+    let Some(start) = text[from..].find(head).map(|i| i + from) else {
         return Vec::new();
     };
-    let body: Vec<char> = text[start + "match self.rail {".len()..].chars().collect();
+    let body: Vec<char> = text[start + head.len()..].chars().collect();
     let mut out: Vec<(String, String)> = Vec::new();
     let mut depth: i32 = 0;
     let mut arm: Option<(String, usize)> = None;

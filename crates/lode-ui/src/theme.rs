@@ -34,7 +34,86 @@ pub struct Theme {
     pub grid: Grid,
     #[serde(default)]
     pub palette: BTreeMap<String, String>,
+    /// The colours of the field names and of every kind of value, worked out
+    /// once per theme — see `Kinds`.
+    #[serde(skip)]
+    kinds: std::sync::OnceLock<Kinds>,
 }
+
+/// The kinds of value a badge can name, in the order they choose colours.
+const KINDS: [&str; 10] = ["str", "int", "num", "bool", "object", "array", "oid", "date", "bin", "null"];
+
+/// What a field's NAME and each KIND of value are drawn in.
+///
+/// Chosen together rather than one at a time, because the trouble was always
+/// between them: a name and its type in two olive greens a few steps apart
+/// are two colours to a comparison and one colour to an eye. So the name is
+/// chosen first, then each kind takes the first colour on its own list that is
+/// far enough — by eye, in OKLab — from everything already taken, and the
+/// theme's whole palette is the fallback.
+#[derive(Debug, Clone)]
+struct Kinds {
+    field: Rgba,
+    colours: [Rgba; KINDS.len()],
+}
+
+/// sRGB to OKLab, for "how different do these LOOK".
+fn oklab(c: Rgba) -> (f32, f32, f32) {
+    let lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    let (r, g, b) = (lin(c.r), lin(c.g), lin(c.b));
+    let l = (0.412_221_47 * r + 0.536_332_55 * g + 0.051_445_99 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    (
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    )
+}
+
+/// OKLab back to sRGB, clamped into the gamut.
+fn from_oklab(l: f32, a: f32, b: f32) -> Rgba {
+    let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b;
+    let m_ = l - 0.105_561_346 * a - 0.063_854_17 * b;
+    let s_ = l - 0.089_484_18 * a - 1.291_485_5 * b;
+    let (l3, m3, s3) = (l_.powi(3), m_.powi(3), s_.powi(3));
+    let enc = |v: f32| {
+        let v = v.clamp(0.0, 1.0);
+        if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+    };
+    Rgba {
+        r: enc(4.076_741_7 * l3 - 3.307_711_6 * m3 + 0.230_969_94 * s3),
+        g: enc(-1.268_438 * l3 + 2.609_757_4 * m3 - 0.341_319_4 * s3),
+        b: enc(-0.004_196_086 * l3 - 0.703_418_6 * m3 + 1.707_614_7 * s3),
+        a: 1.0,
+    }
+}
+
+/// How different two colours look: the distance between them in OKLab.
+pub fn looks_apart(a: Rgba, b: Rgba) -> f32 {
+    let (x, y) = (oklab(a), oklab(b));
+    ((x.0 - y.0).powi(2) + (x.1 - y.1).powi(2) + (x.2 - y.2).powi(2)).sqrt()
+}
+
+/// Whether two colours are of the same FAMILY — two greens, two blues —
+/// whatever their lightness: hue angles in OKLCH within `within` radians.
+/// A grey has no hue to share, so it is never in a family.
+fn same_family(a: Rgba, b: Rgba, within: f32) -> bool {
+    let (x, y) = (oklab(a), oklab(b));
+    let (cx, cy) = ((x.1 * x.1 + x.2 * x.2).sqrt(), (y.1 * y.1 + y.2 * y.2).sqrt());
+    if cx < 0.04 || cy < 0.04 {
+        return false;
+    }
+    let d = (x.2.atan2(x.1) - y.2.atan2(y.1)).abs();
+    d.min(std::f32::consts::TAU - d) < within
+}
+
+/// Far enough apart to read as two colours at a glance, in small text —
+/// between two kinds of value, which are never side by side on one line.
+const APART: f32 = 0.08;
+/// And from the field's NAME, which a badge always stands right beside: two
+/// olives 0.108 apart were reported as "the same green".
+const APART_FROM_NAME: f32 = 0.13;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
@@ -184,9 +263,6 @@ impl Theme {
     pub fn raised(&self) -> Rgba {
         hex(&self.surface.raised, self.base())
     }
-    pub fn overlay(&self) -> Rgba {
-        hex(&self.surface.overlay, self.panel())
-    }
     pub fn status(&self) -> Rgba {
         hex(&self.surface.status, self.panel())
     }
@@ -235,14 +311,8 @@ impl Theme {
     pub fn selection_bg(&self) -> Rgba {
         hex(&self.grid.selection_bg, self.selected())
     }
-    pub fn selection_fg(&self) -> Rgba {
-        hex(&self.grid.selection_fg, self.fg())
-    }
     pub fn null_fg(&self) -> Rgba {
         hex(&self.grid.null_fg, self.muted())
-    }
-    pub fn line_nr(&self) -> Rgba {
-        hex(&self.grid.line_nr, self.muted())
     }
 
     // ── DERIVED roles ───────────────────────────────────────────────────────
@@ -372,6 +442,33 @@ impl Theme {
         Self::toward(self.muted(), self.fg(), self.base(), 2.0)
     }
 
+    /// The HAIRLINE: a 1px edge between two surfaces — a panel and the one
+    /// beside it, the grid's header and its rows, one row and the next, a
+    /// field's box, a secondary button at rest.
+    ///
+    /// Quieter than `divider`, which is for a line somebody AIMS at. The
+    /// theme's own `border` when it is in the band a hairline belongs in —
+    /// there at all, and not shouting; otherwise the weakest mix of the
+    /// foreground onto the base that reaches the bottom of the band. A border
+    /// at 2:1 drawn round every box made the window a drawing of boxes.
+    pub fn border_subtle(&self) -> Rgba {
+        let own = self.border();
+        let c = Self::contrast(own, self.base());
+        if (1.12..=1.6).contains(&c) {
+            own
+        } else {
+            Self::toward(self.fg(), self.muted(), self.base(), 1.2)
+        }
+    }
+
+    /// The hairline UNDER THE POINTER or with something to say — a hovered
+    /// secondary button, a field being typed into, a card that is a question.
+    /// Still 1px: the step from `border_subtle` is in the colour, not the
+    /// width.
+    pub fn border_strong(&self) -> Rgba {
+        self.divider()
+    }
+
     /// The colour one run of a statement is drawn in — see `editor::sql_runs`.
     ///
     /// The seven roles are the seven the 48 themes carry: the generator reads
@@ -398,10 +495,12 @@ impl Theme {
     pub fn json_role(&self, role: crate::workspace::JsonRole) -> Rgba {
         use crate::workspace::JsonRole as R;
         match role {
-            R::Key => hex(&self.syntax.identifier, self.fg()),
-            R::Str => hex(&self.syntax.string, self.fg()),
-            R::Num => hex(&self.syntax.number, self.fg()),
-            R::Word => hex(&self.syntax.keyword, self.accent()),
+            R::Key => self.field_name(),
+            // The VALUES in the colours of their types' badges, so a string is
+            // the same colour in the JSON as `str` is in the tree.
+            R::Str => self.badge("str"),
+            R::Num => self.badge("int"),
+            R::Word => self.badge("bool"),
             // The braces and the commas are the SHAPE, not the content: quiet,
             // so the indentation reads as structure rather than as text.
             R::Punct => self.disabled(),
@@ -464,38 +563,48 @@ impl Theme {
         // A rough "same colour to the eye" test. Not contrast: two colours can
         // have equal luminance and be plainly different (blue and red), and
         // contrast would call those a clash.
-        let near = |a: Rgba, b: Rgba| {
-            (a.r - b.r).abs() + (a.g - b.g).abs() + (a.b - b.b).abs() < 0.12
-        };
-        let mut out: Vec<Rgba> = Vec::with_capacity(6);
+        let dist = |a: Rgba, b: Rgba| (a.r - b.r).abs() + (a.g - b.g).abs() + (a.b - b.b).abs();
+        // In an order that keeps success, warning and error APART: as
+        // neighbours they were the three colours a red-green colour-blind
+        // reader cannot tell from each other, side by side in a pie.
         let candidates = [
             self.accent(),
-            self.success(),
             self.warning(),
-            self.error(),
             Self::mix(self.fg(), self.accent(), 0.5),
+            self.error(),
+            self.title(),
+            self.success(),
             Self::mix(self.accent(), self.panel(), 0.4),
             Self::mix(self.warning(), self.fg(), 0.35),
             Self::mix(self.error(), self.panel(), 0.35),
             Self::mix(self.success(), self.fg(), 0.4),
-            self.title(),
+            Self::mix(self.fg(), self.success(), 0.5),
+            Self::mix(self.fg(), self.error(), 0.5),
+            Self::mix(self.fg(), self.warning(), 0.5),
             self.fg(),
             self.muted(),
         ];
-        for c in candidates {
-            if out.len() == 6 {
-                break;
+        let mut out: Vec<Rgba> = Vec::with_capacity(6);
+        // Two passes. FIRST what is plainly visible — 3:1 against the canvas,
+        // the contrast a mark that is not text needs — and plainly different
+        // from what is taken; THEN, only if that left fewer than six, what is
+        // merely visible and merely different, which is what the old single
+        // pass accepted (1.3:1 and 0.12 apart).
+        for (min_contrast, min_dist) in [(3.0, 0.25), (1.3, 0.12)] {
+            for c in candidates {
+                if out.len() == 6 {
+                    break;
+                }
+                if Self::contrast(c, self.base()) < min_contrast {
+                    continue;
+                }
+                if out.iter().any(|&o| dist(o, c) < min_dist) {
+                    continue;
+                }
+                out.push(c);
             }
-            // Invisible against the canvas is not a colour either.
-            if Self::contrast(c, self.base()) < 1.3 {
-                continue;
-            }
-            if out.iter().any(|&o| near(o, c)) {
-                continue;
-            }
-            out.push(c);
         }
-        // A theme so flat that twelve candidates gave fewer than two: the
+        // A theme so flat that fifteen candidates gave fewer than two: the
         // foreground, which every theme has to be able to show.
         if out.is_empty() {
             out.push(self.fg());
@@ -503,17 +612,166 @@ impl Theme {
         out
     }
 
+    /// The colour a FIELD'S NAME is drawn in — the tree, the grid's headers,
+    /// the JSON keys. See `Kinds`.
+    pub fn field_name(&self) -> Rgba {
+        self.kinds().field
+    }
+
+    /// The colour a type badge — and a value of that type — is drawn in.
+    ///
+    /// EVERY WORD a type is shown as, and its spellings — the badges say
+    /// `str`, a declared schema says `string`, a driver says `objectId` — map
+    /// to one kind, and every kind has a colour no other kind has.
     pub fn badge(&self, kind: &str) -> Rgba {
-        match kind {
-            "string" => hex(&self.syntax.string, self.fg()),
-            "int" | "num" => hex(&self.syntax.number, self.fg()),
-            "bool" => hex(&self.syntax.keyword, self.fg()),
-            "null" => self.null_fg(),
-            "object" | "array" => hex(&self.syntax.function, self.accent()),
-            "oid" => hex(&self.syntax.identifier, self.accent()),
-            "date" => hex(&self.syntax.keyword, self.accent()),
-            _ => self.muted(),
+        let k = match kind.to_ascii_lowercase().as_str() {
+            "str" | "string" | "text" | "varchar" => "str",
+            "int" | "integer" | "int32" | "int64" | "long" | "bigint" => "int",
+            "num" | "number" | "double" | "decimal" | "float" | "real" | "numeric" => "num",
+            "bool" | "boolean" => "bool",
+            "null" => "null",
+            "object" | "document" | "map" => "object",
+            "array" | "list" => "array",
+            "oid" | "objectid" | "uuid" => "oid",
+            "date" | "datetime" | "timestamp" | "ts" | "time" => "date",
+            "bin" | "binary" | "blob" | "bytes" => "bin",
+            _ => return self.muted(),
+        };
+        let i = KINDS.iter().position(|x| *x == k).unwrap_or(0);
+        self.kinds().colours[i]
+    }
+
+    fn kinds(&self) -> &Kinds {
+        self.kinds.get_or_init(|| self.choose_kinds())
+    }
+
+    fn choose_kinds(&self) -> Kinds {
+        let pal = |k: &str| self.palette.get(k).and_then(|v| parse_hex(v));
+        let syn = |v: &str| parse_hex(v);
+        let a = &self.accent;
+        let readable = |c: Rgba| Theme::contrast(c, self.base()) >= 2.0;
+        // THE NAME first, from the colours a theme gives to headings.
+        let field = [self.title(), self.accent(), self.header_fg()]
+            .into_iter()
+            .find(|c| Theme::contrast(*c, self.base()) >= 2.5)
+            .unwrap_or_else(|| self.title());
+        // Each kind's own wishes, most fitting first — the palette's hue by
+        // name where the theme has one, then the syntax colour that means the
+        // same thing in an editor.
+        let wish = |k: &str| -> Vec<Option<Rgba>> {
+            match k {
+                "str" => vec![pal("green"), syn(&self.syntax.string), pal("yellow"), pal("teal")],
+                "int" => vec![pal("orange"), syn(&self.syntax.number)],
+                "num" => vec![pal("yellow"), syn(&a.warning), pal("orange")],
+                "bool" => vec![pal("cyan"), syn(&self.syntax.keyword)],
+                "object" => vec![pal("blue"), syn(&self.syntax.function), syn(&a.info)],
+                "array" => vec![pal("teal"), syn(&self.syntax.operator), syn(&a.secondary)],
+                "oid" => vec![pal("magenta"), syn(&self.syntax.identifier)],
+                "date" => vec![pal("purple"), syn(&a.info), syn(&a.secondary)],
+                "bin" => vec![pal("red"), syn(&a.error)],
+                _ => vec![],
+            }
+        };
+        // Everything the theme has, for a kind whose own wishes are all taken.
+        let mut pool: Vec<Rgba> = self.palette.values().filter_map(|v| parse_hex(v)).collect();
+        // Not the error colour, nor the palette's red: red says "failed",
+        // and only the binary kind asks for it by name.
+        let red = [pal("red"), syn(&a.error)];
+        pool.retain(|c| !red.contains(&Some(*c)));
+        for v in [
+            &self.syntax.string, &self.syntax.number, &self.syntax.keyword, &self.syntax.function,
+            &self.syntax.operator, &self.syntax.identifier, &a.secondary, &a.info, &a.warning,
+            &a.success,
+        ] {
+            if let Some(c) = parse_hex(v) {
+                pool.push(c);
+            }
         }
+        pool.retain(|c| readable(*c));
+        // AND COLOURS THE THEME DOES NOT HAVE, for when it has too few of its
+        // own: a muted palette can be nine colours that are three to an eye.
+        // At the theme's own lightness and colourfulness — so they look like
+        // they belong to it — around the whole wheel.
+        let made: Vec<Rgba> = {
+            let labs: Vec<(f32, f32, f32)> = pool.iter().map(|c| oklab(*c)).collect();
+            let n = labs.len().max(1) as f32;
+            let l = labs.iter().map(|x| x.0).sum::<f32>() / n;
+            let c = (labs.iter().map(|x| (x.1 * x.1 + x.2 * x.2).sqrt()).sum::<f32>() / n).max(0.08);
+            let l = if labs.is_empty() { if self.dark { 0.72 } else { 0.5 } } else { l };
+            // Three lightnesses about the theme's, so two made colours can be
+            // told apart by more than hue alone.
+            [0.0f32, 0.08, -0.08]
+                .iter()
+                .flat_map(|dl| {
+                    (0..24).map(move |i| {
+                        let h = i as f32 * std::f32::consts::TAU / 24.0;
+                        from_oklab(l + dl, c * h.cos(), c * h.sin())
+                    })
+                })
+                .filter(|c| readable(*c))
+                .collect()
+        };
+        let mut taken: Vec<Rgba> = vec![self.null_fg()];
+        // How much room a colour leaves, as a share of what is asked: from the
+        // name it must be APART_FROM_NAME, from the rest APART — and never of
+        // the name's FAMILY, since a darker green beside a green name is
+        // still "the green of the fields".
+        let gap = |c: Rgba, taken: &[Rgba]| {
+            if same_family(c, field, std::f32::consts::FRAC_PI_4) {
+                return 0.0;
+            }
+            let others = taken.iter().map(|t| looks_apart(c, *t) / APART).fold(f32::MAX, f32::min);
+            others.min(looks_apart(c, field) / APART_FROM_NAME)
+        };
+        let mut chosen: [Option<Rgba>; KINDS.len()] = [None; KINDS.len()];
+        // NULL is the absence of a value and looks it: the grid's own null
+        // colour, which is meant to be quiet.
+        if let Some(i) = KINDS.iter().position(|k| *k == "null") {
+            chosen[i] = Some(self.null_fg());
+        }
+        // TWO ROUNDS. First every kind takes one of its OWN wishes, if one is
+        // free; only then do the kinds left over take what remains. Done in
+        // one round, a string that could not have its green took the orange
+        // that numbers wanted, and numbers ended up teal.
+        for (i, k) in KINDS.iter().enumerate() {
+            if chosen[i].is_some() {
+                continue;
+            }
+            if let Some(c) = wish(k).into_iter().flatten().find(|c| readable(*c) && gap(*c, &taken) >= 1.0) {
+                chosen[i] = Some(c);
+                taken.push(c);
+            }
+        }
+        for (i, k) in KINDS.iter().enumerate() {
+            if chosen[i].is_some() {
+                continue;
+            }
+            // The one NEAREST what it wished for, from the theme's colours,
+            // then the made ones; and when nothing is far enough, the one that
+            // comes closest to being.
+            let want = wish(k).into_iter().flatten().next();
+            let nearest = |from: &[Rgba]| {
+                from.iter().copied().filter(|c| gap(*c, &taken) >= 1.0).min_by(|x, y| match want {
+                    Some(w) => looks_apart(*x, w).total_cmp(&looks_apart(*y, w)),
+                    None => std::cmp::Ordering::Equal,
+                })
+            };
+            let pick = nearest(&pool)
+                .or_else(|| nearest(&made))
+                .or_else(|| {
+                    pool.iter()
+                        .chain(made.iter())
+                        .copied()
+                        .map(|c| (gap(c, &taken), c))
+                        .max_by(|x, y| x.0.total_cmp(&y.0))
+                        .map(|(_, c)| c)
+                })
+                .unwrap_or_else(|| self.muted());
+            chosen[i] = Some(pick);
+            taken.push(pick);
+        }
+        let colours = chosen.map(|c| c.unwrap_or_else(|| self.muted()));
+        Kinds { field, colours }
     }
 
     /// The built-in theme: byte for byte the generated LvimBase_dark, so the
@@ -574,11 +832,6 @@ pub fn load(path: &std::path::Path) -> anyhow::Result<Theme> {
     toml::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
 }
 
-/// The theme to start with: `$LODE_THEME`, else the first found, else built in.
-pub fn pick() -> (String, Theme) {
-    pick_named(None)
-}
-
 /// The theme to start with, preferring one by name.
 ///
 /// `want` is what the session remembered. It comes FIRST because it is the most
@@ -608,6 +861,17 @@ pub fn pick_named(want: Option<&str>) -> (String, Theme) {
 mod tests {
     use super::*;
 
+    /// A field's name is never drawn in the colour of a type badge.
+    #[test]
+    fn a_field_name_is_not_the_colour_of_its_type() {
+        let t = Theme::builtin();
+        let name = t.field_name();
+        for kind in ["str", "int", "num", "bool", "object", "array", "oid", "date", "bin"] {
+            assert_ne!(name, t.badge(kind), "{kind}");
+        }
+        assert_ne!(name, t.fg());
+    }
+
     #[test]
     fn hex_parses_and_falls_back() {
         assert_eq!(hex("#20272b", rgb(0xff0000)).r, rgb(0x20272b).r);
@@ -623,6 +887,11 @@ mod tests {
     /// twice.
     #[test]
     fn the_theme_path_names_each_folder_once() {
+        let _env = crate::env_lock();
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = ["HOME", "XDG_CONFIG_HOME", "LODE_THEME_DIR"]
+            .iter()
+            .map(|k| (*k, std::env::var_os(k)))
+            .collect();
         std::env::set_var("HOME", "/tmp/lode-theme-test-home");
         std::env::set_var("XDG_CONFIG_HOME", "/tmp/lode-theme-test-home/.config");
         std::env::remove_var("LODE_THEME_DIR");
@@ -637,7 +906,14 @@ mod tests {
         std::env::set_var("LODE_THEME_DIR", "/tmp/lode-theme-test-other");
         let dirs = theme_dirs();
         assert_eq!(dirs.len(), 2, "{dirs:?}");
-        std::env::remove_var("LODE_THEME_DIR");
+        // PUT BACK, which it did not: the tests after this one that look for
+        // installed themes found an empty `HOME` and checked none of them.
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
     }
 
     /// Whatever a button fills itself with, its text can be read on it.
@@ -647,6 +923,7 @@ mod tests {
     /// where those two are close the text disappeared.
     #[test]
     fn a_filled_button_can_be_read() {
+        let _env = crate::env_lock();
         let mut themes = vec![("builtin".to_string(), Theme::builtin())];
         for (name, path) in discover() {
             if let Ok(t) = load(&path) {
@@ -679,6 +956,30 @@ mod tests {
                     "{name}: the {what} button's own red is {c:.2} against its background"
                 );
             }
+            // A CHIP that is on, a ticked box and the SSH badge are filled
+            // with the accent too, and write in the same ink as a primary —
+            // `widgets::chip`, `widgets::flag`, `widgets::tick`.
+            let c = Theme::contrast(t.on(t.accent()), t.accent());
+            assert!(c >= 2.0, "{name}: text on a chip that is on is {c:.2}");
+        }
+    }
+
+    /// The hairline is there, is quieter than the line somebody aims at, and
+    /// is not a second divider — on every installed theme.
+    #[test]
+    fn a_hairline_is_seen_and_does_not_shout() {
+        let _env = crate::env_lock();
+        let mut themes = vec![("builtin".to_string(), Theme::builtin())];
+        for (name, path) in discover() {
+            if let Ok(t) = load(&path) {
+                themes.push((name, t));
+            }
+        }
+        for (name, t) in &themes {
+            let sub = Theme::contrast(t.border_subtle(), t.base());
+            let strong = Theme::contrast(t.border_strong(), t.base());
+            assert!(sub >= 1.08, "{name}: the hairline is {sub:.2}, which is no line");
+            assert!(sub <= strong + 0.01, "{name}: the hairline ({sub:.2}) is louder than the divider ({strong:.2})");
         }
     }
 
@@ -689,6 +990,7 @@ mod tests {
     /// the light one.
     #[test]
     fn every_series_can_be_seen_and_told_apart() {
+        let _env = crate::env_lock();
         let mut themes = vec![("builtin".to_string(), Theme::builtin())];
         for (name, path) in discover() {
             if let Ok(t) = load(&path) {
@@ -712,8 +1014,15 @@ mod tests {
                 assert!(!same, "{name}: series {i} and {} are one colour ({d:.2})", i + 1);
             }
         }
-        // And past the end they repeat rather than running out.
+        // On the built-in theme every series is a mark that can be SEEN —
+        // 3:1, the contrast a graphic needs — and not merely told from the
+        // background at 1.3.
         let t = Theme::builtin();
+        for i in 0..6 {
+            let c = Theme::contrast(t.series(i), t.base());
+            assert!(c >= 3.0, "builtin: series {i} is {c:.2} against the base");
+        }
+        // And past the end they repeat rather than running out.
         let n = (0..24).map(|i| t.series(i)).collect::<Vec<_>>();
         assert_eq!(n[0].r, n[6].r, "the seventh is the first again");
         // Every theme gives at least four distinguishable series: a pie of
@@ -749,6 +1058,7 @@ mod tests {
     /// passes by finding nothing.
     #[test]
     fn the_derived_roles_can_be_seen_on_every_theme() {
+        let _env = crate::env_lock();
         let mut themes: Vec<(String, Theme)> = vec![("builtin".into(), Theme::builtin())];
         for (name, path) in discover() {
             if let Ok(t) = load(&path) {
@@ -877,6 +1187,7 @@ mod tests {
     /// Pointed at the generator's output with `LODE_THEME_DIR`.
     #[test]
     fn every_generated_theme_loads() {
+        let _env = crate::env_lock();
         let Some(dir) = std::env::var_os("LODE_THEME_DIR") else {
             eprintln!("skipped: set LODE_THEME_DIR to check the real themes");
             return;
@@ -902,6 +1213,25 @@ mod tests {
             }
         }
         eprintln!("checked {} generated theme(s)", found.len());
+    }
+
+    /// Every kind of value has a colour of its own, and its spellings share it.
+    #[test]
+    fn every_type_has_its_own_colour() {
+        let t = Theme::builtin();
+        let kinds = ["str", "int", "num", "bool", "null", "object", "array", "oid", "date", "bin"];
+        for (i, a) in kinds.iter().enumerate() {
+            for b in &kinds[i + 1..] {
+                assert_ne!(t.badge(a), t.badge(b), "{a} and {b} share a colour");
+            }
+        }
+        assert_eq!(t.badge("string"), t.badge("str"));
+        // And they LOOK apart, which is the point: two olives a few steps
+        // apart are different to `assert_ne` and the same to an eye.
+        for k in ["str", "int", "bool", "object", "oid"] {
+            assert!(looks_apart(t.badge(k), t.field_name()) >= APART, "{k} looks like a field name");
+        }
+        assert_eq!(t.badge("objectId"), t.badge("oid"));
     }
 
     #[test]

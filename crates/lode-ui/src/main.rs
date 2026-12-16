@@ -37,6 +37,23 @@ mod workspace;
 
 use gpui::{px, size, AppContext as _, Application, Bounds, WindowBounds, WindowOptions};
 
+/// The process environment, for the tests that change it.
+///
+/// Tests run on threads of one process, and the environment is the process's.
+/// The theme test pointed `HOME` at an empty folder and left it there, so a
+/// test running beside it that meant to check EVERY installed theme could
+/// quietly check only the built-in one, and pass. Anything that sets or reads
+/// `HOME`, `XDG_*`, `LANG*` or `LODE_*` in a test holds this.
+#[cfg(test)]
+pub static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The lock, even after a test that held it failed: a poisoned lock would turn
+/// one failure into a dozen unrelated ones.
+#[cfg(test)]
+pub fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn main() {
     // A window is not the only way to answer "which font, and has it the
     // glyphs". A picture of the rail proves the rail; this prints the numbers
@@ -63,9 +80,9 @@ fn main() {
             std::process::exit(0);
         }
         // The field needs its keys before any window exists.
-        input::bind_keys(cx);
+        // All of them, in one place — `bind_all_keys` is also what a remap
+        // calls, so the two cannot bind different things.
         app::bind_workspace_keys(cx);
-        editor_el::bind_editor_keys(cx);
         // From the same scale as everything else, at the default text size:
         // 1288 x 812, which is where the literal 1280 x 820 came from anyway.
         // The session's own size is not known yet — the workspace reads it —
@@ -88,14 +105,12 @@ fn main() {
         // asks the same question the disconnect does — and it is the only
         // moment that can be vetoed, which is why it is wired here rather than
         // in `on_app_quit`: a quit handler cannot say no.
-        if let Ok(h) = handle.update(cx, |_, window, cx| {
+        let _ = handle.update(cx, |_, window, cx| {
             let entity = cx.entity();
             window.on_window_should_close(cx, move |window, cx| {
                 entity.update(cx, |w: &mut app::Workspace, cx| w.may_close(window, cx))
             });
-        }) {
-            let _ = h;
-        }
+        });
         cx.activate(true);
     });
 }

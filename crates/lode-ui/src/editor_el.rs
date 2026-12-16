@@ -33,8 +33,9 @@ use gpui::{
     ShapedLine, SharedString, Style, TextRun, UTF16Selection, Window,
 };
 
-use crate::editor::{sql_runs, Doc, Pos};
-use crate::input::{InputColors, InputEvent};
+use crate::editor::{sql_line_runs, Doc, LineRuns, Pos};
+use crate::i18n::Lang;
+use crate::input::{InputColors, InputEvent, TextInput};
 use crate::metrics::Metrics;
 use crate::theme::Theme;
 
@@ -64,6 +65,11 @@ actions!(
         ToggleComment,
         Run,
         RunNewTab,
+        DeleteWordBack,
+        DeleteWordForward,
+        RunAtCaret,
+        OpenFind,
+        OpenReplace,
     ]
 );
 
@@ -98,12 +104,19 @@ pub fn bind_editor_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-z", Redo, IN),
         KeyBinding::new("ctrl-y", Redo, IN),
         KeyBinding::new("ctrl-d", DuplicateLine, IN),
+        KeyBinding::new("ctrl-backspace", DeleteWordBack, IN),
+        KeyBinding::new("ctrl-delete", DeleteWordForward, IN),
         KeyBinding::new("ctrl-/", ToggleComment, IN),
         // Enter makes a line; ctrl-enter RUNS. The other way round would mean a
         // half-typed statement reaching the database on a reflex.
         KeyBinding::new("enter", Newline, IN),
         KeyBinding::new("ctrl-enter", Run, IN),
         KeyBinding::new("ctrl-shift-enter", RunNewTab, IN),
+        // Alt-Enter: only the statement the caret is in. A file of twenty
+        // statements is run one at a time far more often than all at once.
+        KeyBinding::new("alt-enter", RunAtCaret, IN),
+        KeyBinding::new("ctrl-f", OpenFind, IN),
+        KeyBinding::new("ctrl-h", OpenReplace, IN),
     ]);
 }
 
@@ -120,6 +133,9 @@ pub enum EditorEvent {
     Run,
     /// Ctrl-Shift-Enter: run it in a tab of its own.
     RunNewTab,
+    /// Alt-Enter: run the statement the caret is in — the whole text, and
+    /// the caret's byte offset in it.
+    RunAtCaret(String, usize),
     /// Escape with nothing of the editor's own in front: the workspace takes
     /// the keyboard back.
     Escaped,
@@ -135,6 +151,17 @@ pub enum Flavour {
     /// been told about. One ink is honest; a SQL palette over something that is
     /// not SQL is a lie that reads as a bug.
     Plain,
+}
+
+/// Find, and replace, over the editor's text.
+struct FindBar {
+    what: gpui::Entity<TextInput>,
+    with: gpui::Entity<TextInput>,
+    /// Whether the replace row is shown (Ctrl-H) or only find (Ctrl-F).
+    replacing: bool,
+    /// How many there are, said beside the field: "no match" is an answer,
+    /// and a bar that just does nothing on Enter is not.
+    found: usize,
 }
 
 pub struct Editor {
@@ -163,8 +190,19 @@ pub struct Editor {
     last_bounds: Option<Bounds<Pixels>>,
     last_rows: usize,
     selecting: bool,
-    /// The range an input method is composing, within the CURRENT LINE.
-    marked: Option<std::ops::Range<usize>>,
+    /// The range an input method is composing: which line, and the bytes of
+    /// it. The LINE is kept because the offsets mean nothing on another one —
+    /// a composition left marked while the cursor moved used to be applied to
+    /// whatever line the cursor reached, cutting it mid-character.
+    marked: Option<(usize, std::ops::Range<usize>)>,
+    /// `#` starts a comment (MySQL, ClickHouse).
+    hash_comments: bool,
+    /// The find bar, while it is open.
+    find: Option<FindBar>,
+    /// What the bar's words are in.
+    lang: Lang,
+    /// The SQL runs of every line, and the hash of the text they are for.
+    lexed: Option<(u64, Vec<LineRuns>)>,
     /// What the word under the cursor could become, and which one is chosen.
     ///
     /// The LIST comes from the workspace, which is the only thing that knows
@@ -175,6 +213,8 @@ pub struct Editor {
     /// The word the candidates are FOR. A list that outlived the word it was
     /// asked about would complete to something nobody typed towards.
     asked_for: String,
+    /// Whether somebody moved through the candidate list (see `on_newline`).
+    picked: bool,
 }
 
 /// How tall the box is, in lines.
@@ -231,9 +271,14 @@ impl Editor {
             last_rows: MIN_ROWS,
             selecting: false,
             marked: None,
+            hash_comments: false,
+            lexed: None,
+            find: None,
+            lang: Lang::English,
             candidates: Vec::new(),
             candidate: 0,
             asked_for: String::new(),
+            picked: false,
         }
     }
 
@@ -247,14 +292,19 @@ impl Editor {
             return;
         }
         self.asked_for = word.to_string();
-        self.candidates = list;
+        // The word ITSELF is no candidate: offered, Enter after a fully typed
+        // `from` replaced it with `from` and swallowed the new line.
+        let w = word.to_lowercase();
+        self.candidates = list.into_iter().filter(|c| c.to_lowercase() != w).collect();
         self.candidate = 0;
+        self.picked = false;
         cx.notify();
     }
 
     fn close_candidates(&mut self) {
         self.candidates.clear();
         self.candidate = 0;
+        self.picked = false;
         self.asked_for.clear();
     }
 
@@ -263,6 +313,9 @@ impl Editor {
         let Some(pick) = self.candidates.get(self.candidate).cloned() else { return false };
         self.close_candidates();
         self.doc.replace_word_before_cursor(&pick);
+        // The word is now the one taken: not asked about again, or the list
+        // reopened on it at once and the next Enter took it a second time.
+        self.asked_for = pick;
         self.after_change(cx);
         true
     }
@@ -300,11 +353,6 @@ impl Editor {
         cx.notify();
     }
 
-    pub fn set_flavour(&mut self, flavour: Flavour, cx: &mut Context<Self>) {
-        self.flavour = flavour;
-        cx.notify();
-    }
-
     /// What `run` should send: the SELECTION if there is one, the whole text
     /// otherwise.
     ///
@@ -319,6 +367,17 @@ impl Editor {
         self.doc.line_count().clamp(MIN_ROWS, MAX_ROWS)
     }
 
+    /// The composition, if it is on the cursor's line and still fits it.
+    fn marked_here(&self) -> Option<std::ops::Range<usize>> {
+        let (l, m) = self.marked.clone()?;
+        let line = self.doc.lines().get(l)?;
+        (l == self.doc.cursor().line
+            && m.end <= line.len()
+            && line.is_char_boundary(m.start)
+            && line.is_char_boundary(m.end))
+        .then_some(m)
+    }
+
     fn after_change(&mut self, cx: &mut Context<Self>) {
         self.follow_cursor();
         self.marked = None;
@@ -326,18 +385,48 @@ impl Editor {
         // ASK about the word under the cursor. The workspace has the schema;
         // this has the word. An empty answer closes the list, which is what
         // moving off the end of a name should do.
-        let word = self.doc.word_before_cursor().map(|(w, _)| w).unwrap_or_default();
-        if word != self.asked_for {
-            if word.is_empty() {
-                self.close_candidates();
+        self.ask_word(cx);
+        // The find bar's count follows the text, not only the bar's field.
+        if let Some(q) = self.find.as_ref().map(|f| f.what.read(cx).text().to_string()) {
+            let n = self.doc.count(&q);
+            if let Some(f) = self.find.as_mut() {
+                f.found = n;
             }
-            cx.emit(EditorEvent::WordAt(word));
         }
         cx.notify();
     }
 
+    /// Ask about the word before the cursor, if it is a different word.
+    ///
+    /// The list on screen is narrowed to what still FITS the new word while
+    /// the answer is on its way: left as it was, it offered names for the
+    /// word before, and Tab took one of them.
+    fn ask_word(&mut self, cx: &mut Context<Self>) {
+        let word = self.doc.word_before_cursor().map(|(w, _)| w).unwrap_or_default();
+        if word == self.asked_for {
+            return;
+        }
+        if word.is_empty() {
+            self.close_candidates();
+            cx.emit(EditorEvent::WordAt(word));
+            return;
+        }
+        let w = word.to_lowercase();
+        self.candidates.retain(|c| c.to_lowercase().starts_with(&w) && c.len() > word.len());
+        self.candidate = self.candidate.min(self.candidates.len().saturating_sub(1));
+        cx.emit(EditorEvent::WordAt(word));
+    }
+
     fn after_move(&mut self, cx: &mut Context<Self>) {
         self.follow_cursor();
+        // Moved OFF the word the list was for: the list goes. It stayed, and
+        // Enter on another line took a name meant for the first one.
+        if !self.candidates.is_empty() {
+            let word = self.doc.word_before_cursor().map(|(w, _)| w).unwrap_or_default();
+            if word != self.asked_for {
+                self.close_candidates();
+            }
+        }
         cx.notify();
     }
 
@@ -358,6 +447,7 @@ impl Editor {
         if !self.candidates.is_empty() {
             let n = self.candidates.len();
             self.candidate = (self.candidate + n - 1) % n;
+            self.picked = true;
             cx.notify();
             return;
         }
@@ -367,6 +457,7 @@ impl Editor {
     fn on_down(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
         if !self.candidates.is_empty() {
             self.candidate = (self.candidate + 1) % self.candidates.len();
+            self.picked = true;
             cx.notify();
             return;
         }
@@ -424,12 +515,14 @@ impl Editor {
         self.after_move(cx);
     }
     fn on_newline(&mut self, _: &Newline, _: &mut Window, cx: &mut Context<Self>) {
-        // Enter TAKES the candidate when the list is open. A new line is one
-        // escape away, and taking the name is what Enter means with a list in
-        // front of it.
-        if self.accept_candidate(cx) {
+        // Enter takes a candidate only one somebody CHOSE, with up or down.
+        // A list that merely opened while they typed is not a question Enter
+        // answers: taking its first entry turned `users` into `users_archive`
+        // at the end of a line. Tab takes the first one, as completion does.
+        if self.picked && self.accept_candidate(cx) {
             return;
         }
+        self.close_candidates();
         self.doc.newline();
         self.after_change(cx);
     }
@@ -473,6 +566,10 @@ impl Editor {
     fn on_run_new_tab(&mut self, _: &RunNewTab, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(EditorEvent::RunNewTab);
     }
+    fn on_run_at_caret(&mut self, _: &RunAtCaret, _: &mut Window, cx: &mut Context<Self>) {
+        let at = self.doc.offset_of(self.doc.cursor());
+        cx.emit(EditorEvent::RunAtCaret(self.doc.text(), at));
+    }
 
     // The shared ones, by `lode_input`'s action types.
     fn on_left(&mut self, _: &crate::input::Left, _: &mut Window, cx: &mut Context<Self>) {
@@ -509,6 +606,14 @@ impl Editor {
     }
     fn on_delete(&mut self, _: &crate::input::Delete, _: &mut Window, cx: &mut Context<Self>) {
         self.doc.delete();
+        self.after_change(cx);
+    }
+    fn on_delete_word_back(&mut self, _: &DeleteWordBack, _: &mut Window, cx: &mut Context<Self>) {
+        self.doc.delete_word_back();
+        self.after_change(cx);
+    }
+    fn on_delete_word_forward(&mut self, _: &DeleteWordForward, _: &mut Window, cx: &mut Context<Self>) {
+        self.doc.delete_word_forward();
         self.after_change(cx);
     }
     fn on_copy(&mut self, _: &crate::input::Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -586,7 +691,216 @@ impl Editor {
         (f32::from(self.scale.small()) * 0.62 * digits + self.scale.cell_pad() * 2.0).round()
     }
 
-    fn runs_for(&self, line: &str) -> Vec<TextRun> {
+    pub fn set_lang(&mut self, lang: Lang) {
+        self.lang = lang;
+    }
+
+    /// Open the bar, with the selection (one line of it) as what to find.
+    fn open_find(&mut self, replacing: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let seed = self.doc.selected_text().filter(|t| !t.contains('\n'));
+        if self.find.is_none() {
+            let colors = self.colors;
+            let (pf, pr) = (self.lang.tr("find.what"), self.lang.tr("find.with"));
+            let what = cx.new(|cx| TextInput::new(cx, pf, colors));
+            let with = cx.new(|cx| TextInput::new(cx, pr, colors));
+            cx.subscribe(&what, |this, input, ev: &InputEvent, cx| {
+                let q = input.read(cx).text().to_string();
+                match ev {
+                    // As it is typed: the count, and the first match from
+                    // where the caret was.
+                    InputEvent::Changed => {
+                        if let Some(f) = this.find.as_mut() {
+                            f.found = this.doc.count(&q);
+                        }
+                        if this.doc.selection().is_some() {
+                            let start = this.doc.selection().map(|(a, _)| a).unwrap_or_default();
+                            this.doc.place(start, false);
+                        }
+                        this.doc.find_next(&q);
+                    }
+                    InputEvent::Submit => {
+                        this.doc.find_next(&q);
+                    }
+                }
+                this.after_move(cx);
+            })
+            .detach();
+            cx.subscribe(&with, |this, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Submit) {
+                    this.replace_one(cx);
+                }
+            })
+            .detach();
+            self.find = Some(FindBar { what, with, replacing, found: 0 });
+        }
+        if let Some(f) = self.find.as_mut() {
+            f.replacing |= replacing;
+            let what = f.what.clone();
+            if let Some(seed) = seed {
+                what.update(cx, |w, cx| w.set_text(seed, cx));
+            }
+            let q = what.read(cx).text().to_string();
+            if let Some(f) = self.find.as_mut() {
+                f.found = self.doc.count(&q);
+            }
+            window.focus(&what.read(cx).focus_handle.clone());
+        }
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find = None;
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn find_query(&self, cx: &App) -> Option<(String, String)> {
+        let f = self.find.as_ref()?;
+        Some((f.what.read(cx).text().to_string(), f.with.read(cx).text().to_string()))
+    }
+
+    fn replace_one(&mut self, cx: &mut Context<Self>) {
+        let Some((q, w)) = self.find_query(cx) else { return };
+        self.doc.replace_next(&q, &w);
+        if let Some(f) = self.find.as_mut() {
+            f.found = self.doc.count(&q);
+        }
+        self.after_change(cx);
+    }
+
+    fn replace_all(&mut self, cx: &mut Context<Self>) {
+        let Some((q, w)) = self.find_query(cx) else { return };
+        self.doc.replace_all(&q, &w);
+        if let Some(f) = self.find.as_mut() {
+            f.found = self.doc.count(&q);
+        }
+        self.after_change(cx);
+    }
+
+    /// The bar, at the top right, over the text.
+    fn find_el(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        use crate::widgets::{btn, Btn};
+        let f = self.find.as_ref()?;
+        let (t, ms) = (&self.theme, self.scale);
+        let count = if f.what.read(cx).text().is_empty() {
+            String::new()
+        } else if f.found == 0 {
+            self.lang.tr("find.none").to_string()
+        } else {
+            self.lang.tr("find.count").replace("{n}", &f.found.to_string())
+        };
+        let field = |e: &gpui::Entity<TextInput>| {
+            gpui::div()
+                .w(px(ms.base() * 14.0))
+                .h(px(ms.control_h()))
+                .px_1()
+                .border_1()
+                .border_color(t.border())
+                .bg(t.base())
+                .child(e.clone())
+        };
+        let mut find_row = gpui::div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(field(&f.what))
+            .child(
+                gpui::div()
+                    .w(px(ms.base() * 5.0))
+                    .text_size(ms.small())
+                    .text_color(if f.found == 0 { t.error() } else { t.muted() })
+                    .child(SharedString::from(count)),
+            )
+            .child(
+                btn(t, ms, "find-next", self.lang.tr("find.next"), Btn::Quiet).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if let Some((q, _)) = this.find_query(cx) {
+                            this.doc.find_next(&q);
+                            this.after_move(cx);
+                        }
+                    },
+                )),
+            )
+            .child(
+                btn(t, ms, "find-close", "\u{f00d}", Btn::Quiet)
+                    // A glyph on its own, at the size of an action rather than
+                    // of the words beside it: at the small text size the cross
+                    // was a speck.
+                    .text_size(ms.action())
+                    .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
+            );
+        if !f.replacing {
+            find_row = find_row.child(
+                btn(t, ms, "find-show-replace", self.lang.tr("find.replace"), Btn::Quiet).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        if let Some(f) = this.find.as_mut() {
+                            f.replacing = true;
+                        }
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        let mut bar = gpui::div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .p_1()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .bg(t.raised())
+            .border_1()
+            .border_color(t.accent())
+            .occlude()
+            // Escape closes the bar and gives the keyboard back to the text.
+            .on_action(cx.listener(|this, _: &crate::app::Escape, window, cx| {
+                this.close_find(window, cx);
+            }))
+            .child(find_row);
+        if f.replacing {
+            bar = bar.child(
+                gpui::div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(field(&f.with))
+                    .child(
+                        btn(t, ms, "find-replace-one", self.lang.tr("find.replace"), Btn::Quiet)
+                            .on_click(cx.listener(|this, _, _, cx| this.replace_one(cx))),
+                    )
+                    .child(
+                        btn(t, ms, "find-replace-all", self.lang.tr("find.replace_all"), Btn::Quiet)
+                            .on_click(cx.listener(|this, _, _, cx| this.replace_all(cx))),
+                    ),
+            );
+        }
+        Some(bar)
+    }
+
+    /// Whether `#` starts a comment in this editor's dialect.
+    pub fn set_hash_comments(&mut self, on: bool) {
+        self.hash_comments = on;
+        self.lexed = None;
+    }
+
+    /// The SQL runs of every line, from a cache that is good while the text
+    /// is the same. Lexing the whole text is what makes a multi-line comment
+    /// right; doing it once per CHANGE rather than per frame is what keeps a
+    /// long script from costing a lex every time the caret blinks.
+    fn sql_lines(&mut self) -> &[LineRuns] {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.doc.lines().hash(&mut h);
+        let key = h.finish();
+        if self.lexed.as_ref().map(|(k, _)| *k) != Some(key) {
+            let runs = sql_line_runs(self.doc.lines(), self.hash_comments);
+            self.lexed = Some((key, runs));
+        }
+        self.lexed.as_ref().map(|(_, r)| r.as_slice()).unwrap_or(&[])
+    }
+
+    fn runs_for(&self, n: usize, line: &str) -> Vec<TextRun> {
         let font = gpui::Font {
             family: self.font.clone(),
             features: Default::default(),
@@ -607,10 +921,18 @@ impl Editor {
         }
         match self.flavour {
             Flavour::Plain => vec![one(line.len(), self.colors.text)],
-            Flavour::Sql => sql_runs(line)
-                .into_iter()
-                .map(|(len, role)| one(len, self.theme.sql_role(role)))
-                .collect(),
+            Flavour::Sql => {
+                let lexed = self.lexed.as_ref().and_then(|(_, r)| r.get(n));
+                match lexed {
+                    // Only when it still COVERS the line: a stale cache is a
+                    // wrong colour at worst, never a run past the text.
+                    Some(r) if r.iter().map(|(l, _)| *l).sum::<usize>() == line.len() => r
+                        .iter()
+                        .map(|(len, role)| one(*len, self.theme.sql_role(*role)))
+                        .collect(),
+                    _ => vec![one(line.len(), self.colors.text)],
+                }
+            }
             Flavour::Json => crate::workspace::json_runs(line)
                 .into_iter()
                 .map(|(len, role)| one(len, self.theme.json_role(role)))
@@ -630,7 +952,12 @@ impl Focusable for Editor {
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        gpui::div()
+        // The find bar is BESIDE the text's key context, not inside it: inside,
+        // the editor's own keys (Enter is a new line, Ctrl-Z an undo of the
+        // statement) would act on the statement while somebody typed in the
+        // bar's field.
+        let find = self.find_el(cx);
+        let text = gpui::div()
             .flex()
             .key_context("Editor")
             .track_focus(&self.focus_handle(cx))
@@ -642,7 +969,7 @@ impl Render for Editor {
             .on_scroll_wheel(cx.listener(|this, ev: &gpui::ScrollWheelEvent, window, cx| {
                 let line_h = f32::from(this.scale.line_h()).max(1.0);
                 let dy = match ev.delta {
-                    gpui::ScrollDelta::Lines(p) => f32::from(p.y),
+                    gpui::ScrollDelta::Lines(p) => p.y,
                     gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / line_h,
                 };
                 if dy == 0.0 {
@@ -693,6 +1020,7 @@ impl Render for Editor {
             .on_action(cx.listener(Self::on_toggle_comment))
             .on_action(cx.listener(Self::on_run))
             .on_action(cx.listener(Self::on_run_new_tab))
+            .on_action(cx.listener(Self::on_run_at_caret))
             .on_action(cx.listener(Self::on_left))
             .on_action(cx.listener(Self::on_right))
             .on_action(cx.listener(Self::on_select_left))
@@ -702,6 +1030,8 @@ impl Render for Editor {
             .on_action(cx.listener(Self::on_select_all))
             .on_action(cx.listener(Self::on_backspace))
             .on_action(cx.listener(Self::on_delete))
+            .on_action(cx.listener(Self::on_delete_word_back))
+            .on_action(cx.listener(Self::on_delete_word_forward))
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_paste))
@@ -709,10 +1039,13 @@ impl Render for Editor {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_action(cx.listener(|this, _: &OpenFind, window, cx| this.open_find(false, window, cx)))
+            .on_action(cx.listener(|this, _: &OpenReplace, window, cx| this.open_find(true, window, cx)))
             .size_full()
             .relative()
             .child(EditorElement { editor: cx.entity() })
-            .children(self.candidates_el(cx))
+            .children(self.candidates_el(cx));
+        gpui::div().size_full().relative().child(text).children(find)
     }
 }
 
@@ -833,6 +1166,13 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        // The lex is brought up to date FIRST, while the editor can still be
+        // written to; everything after reads it.
+        self.editor.update(cx, |e, _| {
+            if e.flavour == Flavour::Sql {
+                e.sql_lines();
+            }
+        });
         let ed = self.editor.read(cx);
         let style = window.text_style();
         let font_size = style.font_size.to_pixels(window.rem_size());
@@ -863,7 +1203,7 @@ impl Element for EditorElement {
         let pad = f32::from(font_size) * 1.2;
         let mut scroll_x = ed.scroll_x.max(0.0);
         if let Some(text) = ed.doc.lines().get(cursor.line) {
-            let runs = ed.runs_for(text);
+            let runs = ed.runs_for(cursor.line, text);
             let shaped = window.text_system().shape_line(
                 SharedString::from(text.clone()),
                 font_size,
@@ -898,7 +1238,7 @@ impl Element for EditorElement {
         for row in 0..rows {
             let n = top + row;
             let Some(text) = ed.doc.lines().get(n) else { break };
-            let runs = ed.runs_for(text);
+            let runs = ed.runs_for(n, text);
             let shaped = window.text_system().shape_line(
                 SharedString::from(text.clone()),
                 font_size,
@@ -1022,8 +1362,11 @@ impl EntityInputHandler for Editor {
         _: &mut Context<Self>,
     ) -> Option<String> {
         let line = self.doc.lines().get(self.doc.cursor().line)?.clone();
-        let start = utf16_to_byte(&line, range.start);
-        let end = utf16_to_byte(&line, range.end);
+        // In ORDER, whatever was asked: a reversed range sliced as given
+        // panicked the window.
+        let (a, b) = (range.start.min(range.end), range.start.max(range.end));
+        let start = utf16_to_byte(&line, a);
+        let end = utf16_to_byte(&line, b);
         if start != range.start || end != range.end {
             *adjusted = Some(byte_to_utf16(&line, start)..byte_to_utf16(&line, end));
         }
@@ -1049,14 +1392,21 @@ impl EntityInputHandler for Editor {
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<std::ops::Range<usize>> {
         let line = self.doc.lines().get(self.doc.cursor().line)?;
-        let m = self.marked.clone()?;
+        let m = self.marked_here()?;
         Some(byte_to_utf16(line, m.start)..byte_to_utf16(line, m.end))
     }
 
     fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
         self.marked = None;
+        self.doc.end_composition();
     }
 
+    /// The COMMIT of a composition, or plain typed text.
+    ///
+    /// With no range, the text replaces what is being composed. Inserting it
+    /// at the cursor instead — what this did — left the composition in place
+    /// and put the committed text after it: every word typed through an
+    /// input method appeared twice.
     fn replace_text_in_range(
         &mut self,
         range: Option<std::ops::Range<usize>>,
@@ -1064,22 +1414,28 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(r) = range.clone() {
-            // The IME is replacing a range of the CURRENT LINE: select it and
-            // let the model's insert do the work, so there is one code path
-            // that edits text.
-            let line = self.doc.lines()[self.doc.cursor().line].clone();
-            let from = utf16_to_byte(&line, r.start);
-            let to = utf16_to_byte(&line, r.end);
-            let l = self.doc.cursor().line;
-            self.doc.place(Pos::new(l, from), false);
-            self.doc.place(Pos::new(l, to), true);
+        let l = self.doc.cursor().line;
+        let Some(line) = self.doc.lines().get(l).cloned() else { return };
+        let composing = self.marked_here().is_some();
+        let span = ime_span(&line, range, self.marked_here(), None);
+        if let Some(sp) = span {
+            self.doc.place_char(Pos::new(l, sp.start), false);
+            self.doc.place_char(Pos::new(l, sp.end), true);
         }
-        self.doc.insert(text);
-        self.marked = None;
-        self.follow_cursor();
-        cx.emit(EditorEvent::Changed);
-        cx.notify();
+        // The commit of a composition joins it as ONE undo step; anything else
+        // is typing, which joins the word it is part of.
+        if composing {
+            self.doc.compose(text);
+            // The composition is OVER: the next one is a new undo step, even
+            // with nothing in between.
+            self.doc.end_composition();
+        } else {
+            self.doc.type_text(text);
+        }
+        // The same ending as a key that edits: this is where TYPED text
+        // arrives, so it is where the word under the cursor is asked about.
+        // It was not, and completion never opened while somebody typed.
+        self.after_change(cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -1091,26 +1447,28 @@ impl EntityInputHandler for Editor {
         cx: &mut Context<Self>,
     ) {
         let l = self.doc.cursor().line;
-        let line = self.doc.lines()[l].clone();
-        let (from, to) = match range {
-            Some(r) => (utf16_to_byte(&line, r.start), utf16_to_byte(&line, r.end)),
-            None => match self.marked.clone() {
-                Some(m) => (m.start, m.end),
-                None => (self.doc.cursor().byte, self.doc.cursor().byte),
-            },
-        };
-        self.doc.place(Pos::new(l, from), false);
-        if to > from {
-            self.doc.place(Pos::new(l, to), true);
+        let Some(line) = self.doc.lines().get(l).cloned() else { return };
+        let here = self.doc.cursor().byte;
+        let sp = ime_span(&line, range, self.marked_here(), Some(here)).unwrap_or(here..here);
+        self.doc.place_char(Pos::new(l, sp.start), false);
+        if sp.end > sp.start {
+            self.doc.place_char(Pos::new(l, sp.end), true);
         }
-        self.doc.insert(text);
-        self.marked = (!text.is_empty()).then(|| from..from + text.len());
-        // The selection the IME asks for is relative to the text it just put
-        // in — the same `+ range.start` the single-line field had wrong.
-        if let (Some(sel), Some(m)) = (new_selected, self.marked.clone()) {
-            let line = self.doc.lines()[l].clone();
-            let s = utf16_to_byte(&line, sel.start) + m.start;
-            self.doc.place(Pos::new(l, s.min(line.len())), false);
+        self.doc.compose(text);
+        // From where the text actually LANDED: the model snaps the cursor to a
+        // grapheme, so a combining mark composed after a letter sits inside
+        // the letter's cluster, and a span computed from the requested start
+        // took the letter with it on the next update.
+        let end = self.doc.cursor().byte;
+        let start = end.saturating_sub(text.len());
+        self.marked = (!text.is_empty()).then_some((l, start..end));
+        // The selection the IME asks for is in UTF-16 units of the TEXT IT
+        // JUST GAVE, not of the line: converted through the line, every
+        // composition after a non-ASCII letter put the caret in the wrong
+        // place.
+        if let Some(sel) = new_selected {
+            let s = sp.start + utf16_to_byte(text, sel.start);
+            self.doc.place_char(Pos::new(l, s), false);
         }
         self.follow_cursor();
         cx.emit(EditorEvent::Changed);
@@ -1149,8 +1507,31 @@ impl EntityInputHandler for Editor {
     }
 }
 
+/// What an input method's edit replaces, in bytes of the line: the range it
+/// named, else the composition in progress, else `fallback` (or nothing, which
+/// leaves the cursor or selection to the model's insert).
+fn ime_span(
+    line: &str,
+    range: Option<std::ops::Range<usize>>,
+    marked: Option<std::ops::Range<usize>>,
+    fallback: Option<usize>,
+) -> Option<std::ops::Range<usize>> {
+    match (range, marked) {
+        (Some(r), _) => {
+            let (a, b) = (r.start.min(r.end), r.start.max(r.end));
+            Some(utf16_to_byte(line, a)..utf16_to_byte(line, b))
+        }
+        (None, Some(m)) => Some(m),
+        (None, None) => fallback.map(|b| b..b),
+    }
+}
+
 fn byte_to_utf16(s: &str, byte: usize) -> usize {
-    let byte = byte.min(s.len());
+    // On a CHARACTER boundary: a byte inside one sliced as given panics.
+    let mut byte = byte.min(s.len());
+    while !s.is_char_boundary(byte) {
+        byte -= 1;
+    }
     s[..byte].chars().map(char::len_utf16).sum()
 }
 
@@ -1201,6 +1582,23 @@ mod tests {
         assert_eq!(byte_to_utf16(e, 1), 1);
         assert_eq!(byte_to_utf16(e, 5), 3);
         assert_eq!(utf16_to_byte(e, 3), 5);
+    }
+
+    /// A commit with no range replaces the composition; one with a range
+    /// replaces that range; and nothing at all leaves the cursor alone.
+    #[test]
+    fn an_ime_edit_replaces_what_it_should() {
+        let line = "при x";
+        // Composing "при" (bytes 0..6), then a commit with no range.
+        assert_eq!(ime_span(line, None, Some(0..6), None), Some(0..6));
+        // A named range is UTF-16 units, and may come reversed.
+        #[allow(clippy::reversed_empty_ranges)]
+        let reversed = 3..1;
+        assert_eq!(ime_span(line, Some(reversed), None, None), Some(2..6));
+        assert_eq!(ime_span(line, None, None, Some(4)), Some(4..4));
+        assert_eq!(ime_span(line, None, None, None), None);
+        // Inside a character is not a place to slice.
+        assert_eq!(byte_to_utf16(line, 1), 0);
     }
 
     /// The box is between three and sixteen lines, whatever is in it.

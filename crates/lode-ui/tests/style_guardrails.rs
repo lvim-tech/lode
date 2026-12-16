@@ -266,3 +266,379 @@ fn a_scrolling_column_comes_from_the_helper() {
         stray.join("\n  ")
     );
 }
+
+// ── a click on a child does not also land on its parent ──────────────────────
+
+/// The source with everything that is not code — comments, strings, char
+/// literals — blanked to spaces, so a `(` in `"(x)"` is not a bracket and the
+/// line numbers still line up.
+fn code_only(text: &str) -> Vec<u8> {
+    let b = text.as_bytes();
+    let mut out = b.to_vec();
+    let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
+        for c in out.iter_mut().take(to.min(b.len())).skip(from) {
+            if *c != b'\n' {
+                *c = b' ';
+            }
+        }
+    };
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            let end = b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |k| i + k);
+            blank(&mut out, i, end);
+            i = end;
+            continue;
+        }
+        if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            let end = text[i + 2..].find("*/").map_or(b.len(), |k| i + 2 + k + 2);
+            blank(&mut out, i, end);
+            i = end;
+            continue;
+        }
+        // A raw string: `r"…"` or `r#"…"#`. Nothing in it is an escape.
+        if c == b'r' && (b.get(i + 1) == Some(&b'"') || b.get(i + 1) == Some(&b'#'))
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+        {
+            let hashes = b[i + 1..].iter().take_while(|&&c| c == b'#').count();
+            if b.get(i + 1 + hashes) == Some(&b'"') {
+                let close = format!("\"{}", "#".repeat(hashes));
+                let from = i + 2 + hashes;
+                let end = text[from..].find(&close).map_or(b.len(), |k| from + k + close.len());
+                blank(&mut out, i, end);
+                i = end;
+                continue;
+            }
+        }
+        if c == b'"' {
+            let mut j = i + 1;
+            while j < b.len() && b[j] != b'"' {
+                j += if b[j] == b'\\' { 2 } else { 1 };
+            }
+            blank(&mut out, i, j + 1);
+            i = j + 1;
+            continue;
+        }
+        // A char literal closes within a few bytes; a lifetime does not.
+        // `'\''` closes after its escape, `'│'` after its UTF-8 bytes.
+        if c == b'\'' {
+            let next = b.get(i + 1).copied().unwrap_or(0);
+            let close = if next == b'\\' {
+                (3..=10).find(|k| b.get(i + k) == Some(&b'\''))
+            } else if next >= 0x80 {
+                (2..=5).find(|k| b.get(i + k) == Some(&b'\''))
+            } else {
+                (b.get(i + 2) == Some(&b'\'')).then_some(2)
+            };
+            if let Some(k) = close {
+                blank(&mut out, i, i + k + 1);
+                i += k + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// One element in a builder chain, as far as text can tell: the methods called
+/// on it, and the elements handed to its `.child(…)` / `.children(…)`.
+#[derive(Default, Debug)]
+struct Element {
+    calls: Vec<String>,
+    /// The line of its first click or press handler, if it has one.
+    handler_line: Option<usize>,
+    children: Vec<Element>,
+}
+
+/// Calls whose closure is the SAME element under a condition — `when(c, |d|
+/// d.on_click(…))` puts a handler on `d`, which is the element the chain is
+/// building — rather than a new one.
+const SAME_ELEMENT: [&str; 6] = ["when", "when_some", "when_none", "map", "then", "then_some"];
+
+/// The handlers whose click a parent must not also receive.
+const HANDLERS: [&str; 3] = ["on_click", "on_mouse_down", "on_mouse_up"];
+
+/// What stops a click at the child: either of gpui's two blocking hitboxes, or
+/// the helpers that apply one.
+const BLOCKERS: [&str; 5] = ["occlude", "block_mouse_except_scroll", "action", "row_action", "hover_action"];
+
+/// Read one bracketed group (or the whole file, at depth 0) as a list of
+/// elements: one per `,` / `;` separated piece.
+///
+/// A BLOCK is where this has to be careful. Its statements are not the element
+/// the block is inside of — only its last expression, the value, is — so the
+/// statements go to `roots` and are walked on their own. And the body of an
+/// item (`fn`, `impl`, `mod`) is not part of any element at all.
+fn read_group(code: &[u8], i: &mut usize, line: &mut usize, roots: &mut Vec<Element>) -> Vec<Element> {
+    let mut out = Vec::new();
+    let mut cur = Element::default();
+    let mut item = false;
+    let mut word = String::new();
+    while *i < code.len() {
+        let c = code[*i];
+        *i += 1;
+        if c.is_ascii_alphanumeric() || c == b'_' {
+            word.push(c as char);
+            continue;
+        }
+        let name = std::mem::take(&mut word);
+        if matches!(name.as_str(), "fn" | "impl" | "mod" | "trait") {
+            item = true;
+        }
+        match c {
+            b'\n' => *line += 1,
+            b'(' | b'[' | b'{' => {
+                let at = *line;
+                let mut inner = read_group(code, i, line, roots);
+                if c == b'{' && item {
+                    roots.extend(inner);
+                    roots.push(std::mem::take(&mut cur));
+                    item = false;
+                    continue;
+                }
+                if c == b'{' {
+                    // Every statement but the value stands on its own.
+                    let tail = inner.pop();
+                    roots.extend(inner);
+                    inner = tail.into_iter().collect();
+                }
+                // Only a `(` straight after a name is a call; a block or an
+                // array is part of whatever it sits in.
+                let name = if c == b'(' { name } else { String::new() };
+                if name == "child" || name == "children" {
+                    cur.children.extend(inner);
+                } else if name.is_empty() || SAME_ELEMENT.contains(&name.as_str()) {
+                    for e in inner {
+                        if cur.handler_line.is_none() {
+                            cur.handler_line = e.handler_line;
+                        }
+                        cur.calls.extend(e.calls);
+                        cur.children.extend(e.children);
+                    }
+                } else {
+                    if HANDLERS.contains(&name.as_str()) && cur.handler_line.is_none() {
+                        cur.handler_line = Some(at);
+                    }
+                    cur.calls.push(name);
+                }
+            }
+            b')' | b']' | b'}' => break,
+            b',' | b';' => {
+                out.push(std::mem::take(&mut cur));
+                item = false;
+            }
+            _ => {}
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// Every element with a handler that sits, at any depth, inside an element
+/// that has one too, and does not stop the click itself.
+fn leaking_clicks(text: &str) -> Vec<usize> {
+    fn walk(e: &Element, inside: bool, out: &mut Vec<usize>) {
+        let blocks = e.calls.iter().any(|c| BLOCKERS.contains(&c.as_str()));
+        if let Some(line) = e.handler_line {
+            if inside && !blocks {
+                out.push(line);
+            }
+        }
+        // A blocking child shields its whole subtree from the parent: the
+        // hitbox in front is the one that stops the pointer.
+        //
+        // So under a blocking element, only its OWN handler makes its children
+        // "inside a clickable"; under one that does not block, the parent's
+        // handler reaches through it as well.
+        let inside = if blocks { e.handler_line.is_some() } else { inside || e.handler_line.is_some() };
+        for c in &e.children {
+            walk(c, inside, out);
+        }
+    }
+    let code = code_only(text);
+    let (mut i, mut line) = (0, 1);
+    let mut roots = Vec::new();
+    while i < code.len() {
+        let top = read_group(&code, &mut i, &mut line, &mut roots);
+        roots.extend(top);
+    }
+    let mut out = Vec::new();
+    for e in &roots {
+        walk(e, false, &mut out);
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// A control inside a clickable row stops the click.
+///
+/// gpui dispatches a mouse event to EVERY hitbox under the pointer, child and
+/// parent alike, so a ✎ on a connection row edited the connection and then
+/// connected to it as well, the arrow on a table opened a tab, a tab's ×
+/// switched to the tab first, and the resize grip on a tile also started
+/// moving it. Each was its own bug report and each had the same cause: the
+/// child did not block the hitbox behind it.
+///
+/// `widgets::action` is the in-row control that always does. This test is what
+/// stops the next one being written without it.
+#[test]
+fn a_click_inside_a_clickable_row_stops_there() {
+    let mut bad = Vec::new();
+    for name in DRAWING.iter().chain(["widgets.rs", "menu.rs"].iter()) {
+        let Ok(text) = std::fs::read_to_string(src_dir().join(name)) else { continue };
+        let lines: Vec<&str> = text.lines().collect();
+        for line in leaking_clicks(&text) {
+            // A parent whose handler is MEANT to see every press — the root
+            // closing an open menu — is said so beside the child, in words.
+            let said = (line.saturating_sub(4)..line).any(|k| {
+                lines.get(k).is_some_and(|l| l.trim_start().starts_with("// click-through:"))
+            });
+            if said {
+                continue;
+            }
+            let shown = text.lines().nth(line - 1).unwrap_or("").trim();
+            bad.push(format!("{name}:{line}  {}", shown.chars().take(70).collect::<String>()));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} handler(s) on a child of a clickable element that do not stop the click, \
+         so the parent receives it as well. Build the control with `widgets::action` \
+         (or give it `.block_mouse_except_scroll()`):\n  {}",
+        bad.len(),
+        bad.join("\n  ")
+    );
+}
+
+/// The walker, against text whose answer is known.
+#[test]
+fn the_click_walker_finds_a_leak_and_only_a_leak() {
+    let sample = "\
+fn a() {\n\
+    div().on_click(x).child(div().on_click(y));\n\
+    div().on_click(x).child(div().occlude().on_click(y));\n\
+    div().on_click(x).child(action(\"id\").on_click(y));\n\
+    div().child(div().on_click(y));\n\
+    div().when(on, |d| d.on_mouse_down(L, z)).child(div().child(\"(\").on_click(q));\n\
+    div().on_click(x).children(v.iter().map(|e| div().block_mouse_except_scroll().on_click(e)));\n\
+    div().on_click(x).child(div().occlude().child(div().on_click(y)));\n\
+    // div().on_click(x).child(div().on_click(y));\n\
+}\n";
+    assert_eq!(leaking_clicks(sample), vec![2, 6]);
+}
+
+/// A LINE is a hairline, and a corner is the one corner.
+///
+/// Every border in a view is `*_1` — one physical pixel, in `border_subtle`
+/// or `border_strong`. The one line that is heavier, the accent on the CHOSEN
+/// row or tab, comes from `widgets::edge` (`EDGE`), and a width or a radius
+/// written anywhere else is a second answer to a question `widgets.rs`
+/// answers: a 3px category edge beside a 2px row edge was one of them, and
+/// the window read as drawn by two hands.
+fn heavy_lines(text: &str) -> Vec<(usize, String)> {
+    let code = code_only(text);
+    let code = String::from_utf8_lossy(&code).to_string();
+    let mut out = Vec::new();
+    for (n, line) in code.lines().enumerate() {
+        let mut rest = line;
+        while let Some(at) = rest.find(".border") {
+            let tail = &rest[at + ".border".len()..];
+            let call: String = tail.chars().take_while(|c| *c != '(').collect();
+            // `.border_color(…)` is a colour, not a width.
+            let width = call.rsplit('_').next().unwrap_or("");
+            let is_width = call.is_empty()
+                || call.starts_with('_') && !call.contains("color") && call != "_box";
+            if is_width {
+                // `.border(px(..))`, `.border_l(px(..))`: a width written out.
+                let raw = call.is_empty() || ["_l", "_r", "_t", "_b", "_x", "_y"].contains(&call.as_str());
+                if raw || (width.chars().all(|c| c.is_ascii_digit()) && width != "1") {
+                    out.push((n + 1, format!(".border{call}(")));
+                }
+            }
+            rest = &tail[call.len().min(tail.len())..];
+        }
+        if let Some(at) = line.find(".rounded") {
+            out.push((n + 1, line[at..].chars().take(20).collect()));
+        }
+    }
+    out
+}
+
+#[test]
+fn a_line_is_a_hairline() {
+    let mut bad = Vec::new();
+    for name in DRAWING.iter().chain(["menu.rs", "board.rs"].iter()) {
+        let Ok(text) = std::fs::read_to_string(src_dir().join(name)) else { continue };
+        for (line, what) in heavy_lines(&text) {
+            bad.push(format!("{name}:{line}  {what}"));
+        }
+    }
+    bad.sort();
+    bad.dedup();
+    assert!(
+        bad.is_empty(),
+        "{} line(s) heavier than a hairline, or a corner, written in a view.\n\
+         Borders are `*_1`; the chosen-row mark is `widgets::edge`; corners are \
+         square everywhere (README, Themes):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// Space comes in steps of four — gpui's `p_1` is 4px, `p_2` 8px — with ONE
+/// half step, 2px, for the dense rows of a list. `py(px(1.0))` next to
+/// `py(px(3.0))` next to `py(px(2.0))` was three answers to one question.
+fn off_scale(text: &str) -> Vec<(usize, String)> {
+    let code = code_only(text);
+    let code = String::from_utf8_lossy(&code).to_string();
+    let mut out = Vec::new();
+    for (n, line) in code.lines().enumerate() {
+        for head in [".p(", ".px(", ".py(", ".pt(", ".pb(", ".pl(", ".pr(", ".m(", ".mx(", ".my(", ".mt(", ".mb(", ".ml(", ".mr(", ".gap("] {
+            let mut rest = line;
+            while let Some(at) = rest.find(head) {
+                let tail = &rest[at + head.len()..];
+                if let Some(arg) = tail.strip_prefix("px(") {
+                    let lit: String = arg.chars().take_while(|c| *c != ')').collect();
+                    if let Ok(v) = lit.trim().parse::<f32>() {
+                        if v != 0.0 && v != 2.0 && v % 4.0 != 0.0 {
+                            out.push((n + 1, format!("{head}px({lit})")));
+                        }
+                    }
+                }
+                rest = tail;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn space_comes_in_steps_of_four() {
+    let mut bad = Vec::new();
+    for name in DRAWING {
+        let Ok(text) = std::fs::read_to_string(src_dir().join(name)) else { continue };
+        for (line, what) in off_scale(&text) {
+            bad.push(format!("{name}:{line}  {what}"));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} space(s) off the 4px scale (2px is the one half step):\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
+}
+
+/// The two walkers above, against text whose answer is known.
+#[test]
+fn the_line_and_space_walkers_find_what_they_should() {
+    let text = "d.border_1().border_color(c)\nd.border_l_3()\nd.border_b(px(2.0))\nd.rounded_md()\n// d.border_2()\n";
+    let found: Vec<usize> = heavy_lines(text).into_iter().map(|(l, _)| l).collect();
+    assert_eq!(found, vec![2, 3, 4]);
+    let text = "d.py(px(2.0)).px(px(12.0))\nd.py(px(1.0))\nd.gap(px(3.0))\nd.px(px(ms.base()))\n";
+    let found: Vec<usize> = off_scale(text).into_iter().map(|(l, _)| l).collect();
+    assert_eq!(found, vec![2, 3]);
+}
